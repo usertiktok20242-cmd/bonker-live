@@ -1,0 +1,1401 @@
+import type {
+  BoZone,
+  BreakoutEvent,
+  Candle,
+  ChainStep,
+  Direction,
+  DirectionPair,
+  H1DirectionSegment,
+  HistoryEntry,
+  InstrumentConfig,
+  InstrumentId,
+  InvalidationReason,
+  PivotPoint,
+  RiskTier,
+  TierScanResult,
+  TierWinrate,
+  Timeframe,
+  TimeframeState,
+  TradeOutcome,
+  TradeSetup,
+  TradingViewSymbolOption,
+  VariantBScanResult,
+  WinratePeriod,
+  WinrateStats,
+} from '../types/trading';
+
+export const TRADINGVIEW_SYMBOLS: Record<InstrumentId, readonly TradingViewSymbolOption[]> = {
+  XAU_USD: [
+    { id: 'OANDA:XAUUSD', symbol: 'OANDA:XAUUSD', label: 'OANDA:XAUUSD', provider: 'OANDA (Paling Tepat)' },
+    { id: 'FX:XAUUSD', symbol: 'FX:XAUUSD', label: 'FX:XAUUSD', provider: 'FXCM (Alternatif)' },
+    { id: 'FX_IDC:XAUUSD', symbol: 'FX_IDC:XAUUSD', label: 'FX_IDC:XAUUSD', provider: 'IDC (Alternatif)' },
+  ],
+  WTICO_USD: [
+    { id: 'OANDA:WTICOUSD', symbol: 'OANDA:WTICOUSD', label: 'OANDA:WTICOUSD', provider: 'OANDA (Paling Tepat)' },
+    { id: 'TVC:USOIL', symbol: 'TVC:USOIL', label: 'TVC:USOIL', provider: 'TVC (Alternatif)' },
+    { id: 'FX_IDC:USOIL', symbol: 'FX_IDC:USOIL', label: 'FX_IDC:USOIL', provider: 'IDC (Alternatif)' },
+  ],
+};
+
+export const STORYLINE_SEQUENCE: readonly Timeframe[] = [
+  'M1',
+  'M5',
+  'M15',
+  'M30',
+  'H1',
+  'H4',
+  'D1',
+] as const;
+
+export const TF_TO_MS: Record<Timeframe, number> = {
+  M1: 60_000,
+  M5: 5 * 60_000,
+  M15: 15 * 60_000,
+  M30: 30 * 60_000,
+  H1: 60 * 60_000,
+  H4: 4 * 60 * 60_000,
+  D1: 24 * 60 * 60_000,
+};
+
+export const DECISIVE_BO_PIPS = 5; // 0.50 on Gold XAUUSD; 0.05 on WTI
+export const SETUP_EXPIRY_MS = 60 * 60_000; // 1 hour from entry-TF BO candle close
+const MYT_OFFSET_MS = 8 * 60 * 60_000; // Asia/Kuala_Lumpur (UTC+8)
+const PIVOT_WICK_NEIGHBORHOOD = 2;
+
+export const INSTRUMENT_CONFIG: Record<InstrumentId, InstrumentConfig> = {
+  XAU_USD: {
+    id: 'XAU_USD',
+    symbol: 'XAU/USD',
+    label: 'Gold (XAU/USD)',
+    shortLabel: 'Gold',
+    pipSize: 0.1, // Kelas 2 p.16: Emas gerak $1 = 10 pip
+    pipLabel: 'pip',
+    decimals: 2,
+    smallZoneMaxPips: 50,
+    pipValuePer001Lot: 0.1, // 18 pip @ 0.01 lot = $1.80
+    spreadPips: 2.5,
+    defaultBasePrice: 3620.0,
+  },
+  WTICO_USD: {
+    id: 'WTICO_USD',
+    symbol: 'WTICO/USD',
+    label: 'WTI Oil (WTICO/USD)',
+    shortLabel: 'WTI',
+    pipSize: 0.01,
+    pipLabel: 'pip',
+    decimals: 2,
+    smallZoneMaxPips: 40,
+    pipValuePer001Lot: 0.1,
+    spreadPips: 3.0,
+    defaultBasePrice: 81.5,
+  },
+};
+
+export const DIRECTION_PAIRS: readonly DirectionPair[] = [
+  {
+    id: 'H1_M15',
+    label: 'H1 → M15 → M5',
+    directionTf: 'H1',
+    tradeTf: 'M15',
+    earlyTf: 'M5',
+    caption: 'SOP Live Varian B (Standard)',
+  },
+  {
+    id: 'H1_M5',
+    label: 'H1 → M5 → M1',
+    directionTf: 'H1',
+    tradeTf: 'M5',
+    earlyTf: 'M1',
+    caption: 'Entry awal (High Risk M1 CF)',
+  },
+] as const;
+
+export const TIER_RULES: Record<
+  RiskTier,
+  {
+    tierLabel: string;
+    subtitle: string;
+    cfTypeLabel: string;
+    minZonePips: number;
+    slBufferPips: number;
+    tpPips: number;
+  }
+> = {
+  low: {
+    tierLabel: 'Low Risk',
+    subtitle: 'SOP Varian B · M15 → M5 VR → M5 CF',
+    cfTypeLabel: '2-TF M15 → M5 VR → M5 CF',
+    minZonePips: 20,
+    slBufferPips: 30,
+    tpPips: 70,
+  },
+  medium: {
+    tierLabel: 'Medium Risk',
+    subtitle: 'Entry Terus M5 · Sebelum M5 VR',
+    cfTypeLabel: 'H1 → M15 → M5 BO (Pra-VR)',
+    minZonePips: 20,
+    slBufferPips: 30,
+    tpPips: 70,
+  },
+  high: {
+    tierLabel: 'High Risk',
+    subtitle: 'Entry Awal M1 · M5 → M1 VR → M1 CF',
+    cfTypeLabel: 'H1 → M5 → M1 VR → M1 CF',
+    minZonePips: 10,
+    slBufferPips: 15,
+    tpPips: 40,
+  },
+};
+
+export function getNextLowerTf(tf: Timeframe): Timeframe | null {
+  const idx = STORYLINE_SEQUENCE.indexOf(tf);
+  if (idx <= 0) return null;
+  return STORYLINE_SEQUENCE[idx - 1];
+}
+
+export function roundPrice(price: number, instrument: InstrumentId): number {
+  const decimals = INSTRUMENT_CONFIG[instrument].decimals;
+  const factor = Math.pow(10, decimals);
+  return Math.round(price * factor) / factor;
+}
+
+export function toPips(priceDiff: number, instrument: InstrumentId): number {
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  return Math.round((Math.abs(priceDiff) / cfg.pipSize) * 10) / 10;
+}
+
+/**
+ * Moving Average Period 1, Shift 0, Simple, Apply to Close.
+ * Exactly matches MT5 setting in Kelas 2 PDF p.2.
+ */
+export function computeMA1(candles: readonly Candle[]): number[] {
+  return candles.map((c) => c.close);
+}
+
+function getNeighborhoodWick(
+  candles: readonly Candle[],
+  centerIdx: number,
+  type: 'R' | 'S',
+  maxIdxInclusive: number,
+  neighborhood: number = PIVOT_WICK_NEIGHBORHOOD
+): number {
+  const lo = Math.max(0, centerIdx - neighborhood);
+  const hi = Math.min(candles.length - 1, maxIdxInclusive, centerIdx + neighborhood);
+  if (type === 'R') {
+    let highest = candles[centerIdx].high;
+    for (let k = lo; k <= hi; k++) {
+      if (candles[k].high > highest) highest = candles[k].high;
+    }
+    return highest;
+  }
+  let lowest = candles[centerIdx].low;
+  for (let k = lo; k <= hi; k++) {
+    if (candles[k].low < lowest) lowest = candles[k].low;
+  }
+  return lowest;
+}
+
+/**
+ * Detects genuine V (Support) and inverted-V (^) (Resistance) turning points
+ * strictly along CLOSED candle close prices (MA1). Smooth consecutive
+ * same-direction candles ("lekuk") do not create pivots.
+ */
+export function detectPivots(
+  candles: readonly Candle[],
+  neighborhood: number = PIVOT_WICK_NEIGHBORHOOD
+): PivotPoint[] {
+  if (candles.length < 3) return [];
+
+  const pivots: PivotPoint[] = [];
+  let slope: -1 | 0 | 1 = 0;
+  let extremeIdx = 0;
+  let extremePrice = candles[0].close;
+
+  for (let i = 1; i < candles.length; i++) {
+    const prevClose = candles[i - 1].close;
+    const currClose = candles[i].close;
+    const diff = currClose - prevClose;
+
+    if (Math.abs(diff) < 1e-9) {
+      continue;
+    }
+
+    const stepDir: -1 | 1 = diff > 0 ? 1 : -1;
+
+    if (slope === 0) {
+      slope = stepDir;
+      extremeIdx = i;
+      extremePrice = currClose;
+      continue;
+    }
+
+    if (stepDir === slope) {
+      extremeIdx = i;
+      extremePrice = currClose;
+    } else {
+      const type: 'R' | 'S' = slope === 1 ? 'R' : 'S';
+      pivots.push({
+        index: extremeIdx,
+        time: candles[extremeIdx].time,
+        price: extremePrice,
+        tipWickPrice: getNeighborhoodWick(
+          candles,
+          extremeIdx,
+          type,
+          candles.length - 1,
+          neighborhood
+        ),
+        type,
+      });
+      slope = stepDir;
+      extremeIdx = i;
+      extremePrice = currClose;
+    }
+  }
+
+  return pivots;
+}
+
+/**
+ * Detects decisive SOP Bonker Variant B Breakouts (BO Buy / BO Sell) strictly
+ * on CLOSED candles.
+ *
+ * CRITICAL Decisive BO Rule:
+ * - BO BUY only counts when closed candle `close` >= swing-high tip-area wick + 5 pips
+ * - BO SELL only counts when closed candle `close` <= swing-low tip-area wick - 5 pips
+ * - Never trigger on incomplete/forming candles.
+ * - Never trigger merely on closing past pivot close price.
+ */
+export function analyzeTimeframe(
+  candles: readonly Candle[],
+  instrument: InstrumentId,
+  timeframe: Timeframe
+): TimeframeState {
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  const ma1 = computeMA1(candles);
+  const tfMs = TF_TO_MS[timeframe];
+  const decisiveMargin = cfg.pipSize * DECISIVE_BO_PIPS - 1e-9;
+
+  // Strictly ignore incomplete/live forming candles
+  const closedCandles = candles.filter((c) => c.complete);
+  const pivots = detectPivots(closedCandles, PIVOT_WICK_NEIGHBORHOOD);
+  const breakouts: BreakoutEvent[] = [];
+  const zones: BoZone[] = [];
+
+  if (closedCandles.length < 3 || pivots.length < 2) {
+    return {
+      timeframe,
+      direction: 'NEUTRAL',
+      lastBreakout: null,
+      activeZone: null,
+      pivots,
+      zones,
+      breakouts,
+      ma1,
+    };
+  }
+
+  let latestR: PivotPoint | null = null;
+  let latestS: PivotPoint | null = null;
+  let pivotCursor = 0;
+
+  const brokenRIndices = new Set<number>();
+  const brokenSIndices = new Set<number>();
+
+  for (let i = 0; i < closedCandles.length; i++) {
+    // Only register pivots strictly confirmed before candle i
+    while (pivotCursor < pivots.length && pivots[pivotCursor].index < i - 1) {
+      const p = pivots[pivotCursor];
+      if (p.type === 'R') {
+        latestR = p;
+      } else {
+        latestS = p;
+      }
+      pivotCursor++;
+    }
+
+    const candle = closedCandles[i];
+    const close = candle.close;
+
+    // Causal tip-area wick (never peeks at candle i or future candles)
+    if (
+      latestR &&
+      !brokenRIndices.has(latestR.index) &&
+      latestS
+    ) {
+      const rTipWick = getNeighborhoodWick(
+        closedCandles,
+        latestR.index,
+        'R',
+        i - 1,
+        PIVOT_WICK_NEIGHBORHOOD
+      );
+      if (close >= rTipWick + decisiveMargin) {
+        const oppWick = getNeighborhoodWick(
+          closedCandles,
+          latestS.index,
+          'S',
+          i - 1,
+          PIVOT_WICK_NEIGHBORHOOD
+        );
+        const rawTop = roundPrice(Math.max(latestR.price, latestS.price), instrument);
+        const rawBot = roundPrice(Math.min(latestR.price, latestS.price), instrument);
+        const rawSizePips = toPips(rawTop - rawBot, instrument);
+
+        const ev: BreakoutEvent = {
+          index: i,
+          time: candle.time,
+          closeTime: candle.time + tfMs,
+          direction: 'BUY',
+          brokenPivot: latestR,
+          oppositePivot: latestS,
+          brokenPivotWick: roundPrice(rTipWick, instrument),
+          oppositePivotWick: roundPrice(oppWick, instrument),
+          closePrice: close,
+        };
+        breakouts.push(ev);
+        brokenRIndices.add(latestR.index);
+
+        zones.push({
+          id: `${instrument}-${timeframe}-BUY-${candle.time}`,
+          instrument,
+          timeframe,
+          direction: 'BUY',
+          topPrice: rawTop,
+          bottomPrice: rawBot,
+          rawTopPrice: rawTop,
+          rawBottomPrice: rawBot,
+          startIndex: Math.min(latestR.index, latestS.index),
+          startTime: Math.min(latestR.time, latestS.time),
+          brokenPivotPrice: latestR.price,
+          oppositePivotPrice: latestS.price,
+          brokenPivotWick: roundPrice(rTipWick, instrument),
+          oppositePivotWick: roundPrice(oppWick, instrument),
+          sizePips: rawSizePips,
+          rawSizePips,
+          isSmallZone: rawSizePips <= cfg.smallZoneMaxPips,
+          broken: false,
+        });
+      }
+    }
+
+    if (
+      latestS &&
+      !brokenSIndices.has(latestS.index) &&
+      latestR
+    ) {
+      const sTipWick = getNeighborhoodWick(
+        closedCandles,
+        latestS.index,
+        'S',
+        i - 1,
+        PIVOT_WICK_NEIGHBORHOOD
+      );
+      if (close <= sTipWick - decisiveMargin) {
+        const oppWick = getNeighborhoodWick(
+          closedCandles,
+          latestR.index,
+          'R',
+          i - 1,
+          PIVOT_WICK_NEIGHBORHOOD
+        );
+        const rawTop = roundPrice(Math.max(latestS.price, latestR.price), instrument);
+        const rawBot = roundPrice(Math.min(latestS.price, latestR.price), instrument);
+        const rawSizePips = toPips(rawTop - rawBot, instrument);
+
+        const ev: BreakoutEvent = {
+          index: i,
+          time: candle.time,
+          closeTime: candle.time + tfMs,
+          direction: 'SELL',
+          brokenPivot: latestS,
+          oppositePivot: latestR,
+          brokenPivotWick: roundPrice(sTipWick, instrument),
+          oppositePivotWick: roundPrice(oppWick, instrument),
+          closePrice: close,
+        };
+        breakouts.push(ev);
+        brokenSIndices.add(latestS.index);
+
+        zones.push({
+          id: `${instrument}-${timeframe}-SELL-${candle.time}`,
+          instrument,
+          timeframe,
+          direction: 'SELL',
+          topPrice: rawTop,
+          bottomPrice: rawBot,
+          rawTopPrice: rawTop,
+          rawBottomPrice: rawBot,
+          startIndex: Math.min(latestS.index, latestR.index),
+          startTime: Math.min(latestS.time, latestR.time),
+          brokenPivotPrice: latestS.price,
+          oppositePivotPrice: latestR.price,
+          brokenPivotWick: roundPrice(sTipWick, instrument),
+          oppositePivotWick: roundPrice(oppWick, instrument),
+          sizePips: rawSizePips,
+          rawSizePips,
+          isSmallZone: rawSizePips <= cfg.smallZoneMaxPips,
+          broken: false,
+        });
+      }
+    }
+  }
+
+  // Mark zones broken when a subsequent CLOSED candle body closes strictly beyond the opposite edge
+  for (const zone of zones) {
+    const startSearch = Math.max(0, zone.startIndex + 1);
+    for (let j = startSearch; j < closedCandles.length; j++) {
+      if (zone.direction === 'BUY' && closedCandles[j].close < zone.bottomPrice) {
+        zone.broken = true;
+        break;
+      }
+      if (zone.direction === 'SELL' && closedCandles[j].close > zone.topPrice) {
+        zone.broken = true;
+        break;
+      }
+    }
+  }
+
+  const lastBreakout = breakouts.length > 0 ? breakouts[breakouts.length - 1] : null;
+  const direction: Direction = lastBreakout ? lastBreakout.direction : 'NEUTRAL';
+
+  let activeZone: BoZone | null = null;
+  for (let i = zones.length - 1; i >= 0; i--) {
+    if (zones[i].direction === direction && !zones[i].broken) {
+      activeZone = zones[i];
+      break;
+    }
+  }
+
+  return {
+    timeframe,
+    direction,
+    lastBreakout,
+    activeZone,
+    pivots,
+    zones,
+    breakouts,
+    ma1,
+  };
+}
+
+/**
+ * H1 Direction-Flip Reset (Variant B):
+ * Collapses consecutive same-direction H1 BOs into ONE direction segment
+ * anchored at the FIRST H1 BO of that direction run (the direction-flip BO).
+ * Same-direction continuation BOs do NOT reset lower-TF chains.
+ */
+export function getH1DirectionSegments(h1State: TimeframeState): H1DirectionSegment[] {
+  const segments: H1DirectionSegment[] = [];
+  for (const bo of h1State.breakouts) {
+    const prev = segments[segments.length - 1];
+    if (prev && prev.direction === bo.direction) {
+      prev.latestBo = bo;
+      prev.breakouts.push(bo);
+    } else {
+      segments.push({
+        direction: bo.direction,
+        flipBo: bo,
+        latestBo: bo,
+        breakouts: [bo],
+      });
+    }
+  }
+  return segments;
+}
+
+/**
+ * Strict Higher-TF Timing Rule:
+ * Lower-TF swing tips AND BOs only count AFTER the higher-TF anchor BO candle has CLOSED.
+ */
+function isStrictlyAfterAnchor(bo: BreakoutEvent, anchorCloseTime: number): boolean {
+  return bo.time >= anchorCloseTime && bo.brokenPivot.time >= anchorCloseTime;
+}
+
+function buildValidatedSetup(params: {
+  instrument: InstrumentId;
+  tier: RiskTier;
+  direction: 'BUY' | 'SELL';
+  directionTf: Timeframe;
+  tradeTf: Timeframe;
+  triggerTf: Timeframe;
+  h1FlipBo: BreakoutEvent;
+  entryBo: BreakoutEvent;
+  entryTfCandles: readonly Candle[];
+  h1Breakouts: readonly BreakoutEvent[];
+  nowMs: number;
+  hasVr: boolean;
+  vrTf: Timeframe | null;
+  vrNote: string;
+  cfNote: string;
+  sopSummary: string;
+  chainLabel: string;
+}): { setup: TradeSetup | null; invalidReason?: InvalidationReason } {
+  const {
+    instrument,
+    tier,
+    direction,
+    directionTf,
+    tradeTf,
+    triggerTf,
+    h1FlipBo,
+    entryBo,
+    entryTfCandles,
+    h1Breakouts,
+    nowMs,
+    hasVr,
+    vrTf,
+    vrNote,
+    cfNote,
+    sopSummary,
+    chainLabel,
+  } = params;
+
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  const rule = TIER_RULES[tier];
+
+  // 1. Raw zone from broken swing-tip close to latest opposite swing-tip close
+  const brokenClose = entryBo.brokenPivot.price;
+  const oppClose = entryBo.oppositePivot.price;
+  let zoneTop = roundPrice(Math.max(brokenClose, oppClose), instrument);
+  let zoneBottom = roundPrice(Math.min(brokenClose, oppClose), instrument);
+  const rawZonePips = toPips(zoneTop - zoneBottom, instrument);
+
+  // 2. Extend far edge if raw zone < minZonePips (20p Low/Med, 10p High)
+  const minZoneDist = rule.minZonePips * cfg.pipSize;
+  if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
+    if (direction === 'SELL') {
+      zoneTop = roundPrice(Math.max(zoneTop, entryBo.oppositePivotWick), instrument);
+      if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
+        zoneTop = roundPrice(zoneBottom + minZoneDist, instrument);
+      }
+    } else {
+      zoneBottom = roundPrice(Math.min(zoneBottom, entryBo.oppositePivotWick), instrument);
+      if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
+        zoneBottom = roundPrice(zoneTop - minZoneDist, instrument);
+      }
+    }
+  }
+
+  const zoneSizePips = toPips(zoneTop - zoneBottom, instrument);
+
+  // 3. SL: buffer beyond max(oppWick, zoneTop) for SELL or min(oppWick, zoneBottom) for BUY
+  const slBuffer = rule.slBufferPips * cfg.pipSize;
+  const slPrice =
+    direction === 'SELL'
+      ? roundPrice(Math.max(entryBo.oppositePivotWick, zoneTop) + slBuffer, instrument)
+      : roundPrice(Math.min(entryBo.oppositePivotWick, zoneBottom) - slBuffer, instrument);
+
+  // 4. TP: fixed pips from the furthest entry edge closest to SL; SKIP if TP lands inside zone
+  const entryEdgePrice = direction === 'SELL' ? zoneTop : zoneBottom;
+  const tpDist = rule.tpPips * cfg.pipSize;
+  const tpPrice =
+    direction === 'SELL'
+      ? roundPrice(entryEdgePrice - tpDist, instrument)
+      : roundPrice(entryEdgePrice + tpDist, instrument);
+
+  if (direction === 'SELL' && tpPrice >= zoneBottom - 1e-9) {
+    return { setup: null, invalidReason: undefined };
+  }
+  if (direction === 'BUY' && tpPrice <= zoneTop + 1e-9) {
+    return { setup: null, invalidReason: undefined };
+  }
+
+  // Pullback entry price shown = near edge (first touch entering the zone)
+  const entryPrice = direction === 'SELL' ? zoneBottom : zoneTop;
+  const slPips = toPips(slPrice - entryPrice, instrument);
+  const tpPips = toPips(tpPrice - entryPrice, instrument);
+  const rrRatio = slPips > 0 ? Math.round((tpPips / slPips) * 10) / 10 : 0;
+
+  // 5. Check opposite H1 BO after entry BO (chain_broken)
+  const oppDir: 'BUY' | 'SELL' = direction === 'BUY' ? 'SELL' : 'BUY';
+  const hasOppH1Flip = h1Breakouts.some(
+    (b) => b.direction === oppDir && b.time > entryBo.time
+  );
+  if (hasOppH1Flip) {
+    return { setup: null, invalidReason: 'chain_broken' };
+  }
+
+  // 6. Check candle-by-candle invalidation, zone entry, TP hit, and 1-hour expiry
+  const expiresAt = entryBo.closeTime + SETUP_EXPIRY_MS;
+  let enteredZone = false;
+
+  for (const c of entryTfCandles) {
+    if (c.time < entryBo.closeTime) continue;
+
+    // SL invalidation: closed candle body closes strictly past SL
+    if (c.complete) {
+      if (direction === 'SELL' && c.close > slPrice) {
+        return { setup: null, invalidReason: 'sl_broken' };
+      }
+      if (direction === 'BUY' && c.close < slPrice) {
+        return { setup: null, invalidReason: 'sl_broken' };
+      }
+    }
+
+    // Track whether price pulled back into the zone
+    if (!enteredZone) {
+      if (direction === 'SELL' && c.high >= zoneBottom) {
+        enteredZone = true;
+      } else if (direction === 'BUY' && c.low <= zoneTop) {
+        enteredZone = true;
+      }
+    }
+
+    // If already entered zone and candle hit TP -> setup already completed
+    if (enteredZone) {
+      if (direction === 'SELL' && c.low <= tpPrice) {
+        return { setup: null, invalidReason: 'tp_hit' };
+      }
+      if (direction === 'BUY' && c.high >= tpPrice) {
+        return { setup: null, invalidReason: 'tp_hit' };
+      }
+    }
+  }
+
+  // 1-hour expiry if price never pulled back into the zone
+  if (!enteredZone && nowMs > expiresAt) {
+    return { setup: null, invalidReason: 'expired' };
+  }
+
+  const setup: TradeSetup = {
+    id: `${instrument}-${tier}-${direction}-${entryBo.time}`,
+    instrument,
+    symbol: cfg.symbol,
+    directionTf,
+    tradeTf,
+    triggerTf,
+    riskTier: tier,
+    tierLabel: rule.tierLabel,
+    cfTypeLabel: rule.cfTypeLabel,
+    direction,
+    status: enteredZone ? 'AKTIF' : 'SEDIA',
+    statusLabel: enteredZone ? 'Dalam Zon (Entry Aktif)' : 'Tunggu Pullback Ke Zon',
+    entryPrice,
+    entryEdgePrice,
+    zoneTop,
+    zoneBottom,
+    zoneSizePips,
+    rawZonePips,
+    isSmallZone: zoneSizePips <= cfg.smallZoneMaxPips,
+    zoneActionLabel: enteredZone
+      ? 'Harga sudah masuk zon'
+      : `Tamat ${formatTimeShort(expiresAt)} MYT`,
+    tpPrice,
+    slPrice,
+    tpPips,
+    slPips,
+    riskReward: `1 : ${rrRatio.toFixed(1)}`,
+    hasVr,
+    vrTf,
+    vrNote,
+    cfNote,
+    sopSummary,
+    chainLabel,
+    h1FlipTime: h1FlipBo.time,
+    entryBoTime: entryBo.time,
+    entryBoCloseTime: entryBo.closeTime,
+    expiresAt,
+    enteredZone,
+    createdAt: entryBo.closeTime,
+    sourceZoneId: `${instrument}-${triggerTf}-${direction}-${entryBo.time}`,
+    locked: true,
+    lockedAt: entryBo.closeTime,
+  };
+
+  return { setup };
+}
+
+/**
+ * Exact Teknik Bonker MTF Variant B Scanner.
+ * Returns 3 genuinely distinct, non-overlapping risk tiers:
+ * - LOW RISK:    H1 flip -> M15 BO searah -> MANDATORY M5 VR -> M5 CF (20p min / +30p SL / 70p TP)
+ * - MEDIUM RISK: H1 flip -> M15 BO searah -> M5 BO searah BEFORE M5 VR (yields once M5 VR forms!)
+ * - HIGH RISK:   H1 flip -> M5 BO searah -> M1 VR -> M1 CF (10p min / +15p SL / 40p TP)
+ *
+ * NO fake fallback zones: returns `null` when no valid active setup exists.
+ */
+export function scanVariantBSetups(
+  candlesByTf: Record<Timeframe, Candle[]>,
+  instrument: InstrumentId,
+  nowMs: number = Date.now()
+): VariantBScanResult {
+  const states = {} as Record<Timeframe, TimeframeState>;
+  for (const tf of STORYLINE_SEQUENCE) {
+    states[tf] = analyzeTimeframe(candlesByTf[tf] ?? [], instrument, tf);
+  }
+
+  const h1Segments = getH1DirectionSegments(states.H1);
+  const h1Anchor = h1Segments.length > 0 ? h1Segments[h1Segments.length - 1] : null;
+
+  const emptyLow: TierScanResult = {
+    tier: 'low',
+    tierLabel: TIER_RULES.low.tierLabel,
+    subtitle: TIER_RULES.low.subtitle,
+    setup: null,
+    stage: 'Tunggu H1 flip BO',
+    chainLabel: 'Tunggu H1 direction-flip BO',
+    steps: [
+      { label: 'H1 flip BO', done: false },
+      { label: 'M15 BO searah', done: false },
+      { label: 'M5 VR (lawan)', done: false },
+      { label: 'M5 CF (searah)', done: false },
+    ],
+    reason: 'Belum ada breakout H1 yang muktamad (5 pip melepasi wick bucu).',
+  };
+
+  const emptyMed: TierScanResult = {
+    tier: 'medium',
+    tierLabel: TIER_RULES.medium.tierLabel,
+    subtitle: TIER_RULES.medium.subtitle,
+    setup: null,
+    stage: 'Tunggu H1 flip BO',
+    chainLabel: 'Tunggu H1 direction-flip BO',
+    steps: [
+      { label: 'H1 flip BO', done: false },
+      { label: 'M15 BO searah', done: false },
+      { label: 'M5 BO terus (pra-VR)', done: false },
+    ],
+    reason: 'Belum ada breakout H1 yang muktamad (5 pip melepasi wick bucu).',
+  };
+
+  const emptyHigh: TierScanResult = {
+    tier: 'high',
+    tierLabel: TIER_RULES.high.tierLabel,
+    subtitle: TIER_RULES.high.subtitle,
+    setup: null,
+    stage: 'Tunggu H1 flip BO',
+    chainLabel: 'Tunggu H1 direction-flip BO',
+    steps: [
+      { label: 'H1 flip BO', done: false },
+      { label: 'M5 BO searah', done: false },
+      { label: 'M1 VR (lawan)', done: false },
+      { label: 'M1 CF (searah)', done: false },
+    ],
+    reason: 'Belum ada breakout H1 yang muktamad (5 pip melepasi wick bucu).',
+  };
+
+  if (!h1Anchor) {
+    return {
+      states,
+      h1Segments,
+      h1Anchor: null,
+      tiers: { low: emptyLow, medium: emptyMed, high: emptyHigh },
+      setups: { low: null, medium: null, high: null },
+      candleCueDaily: states.D1.direction,
+      candleCueHourly: states.H1.direction,
+    };
+  }
+
+  const dir = h1Anchor.direction;
+  const oppDir: 'BUY' | 'SELL' = dir === 'BUY' ? 'SELL' : 'BUY';
+  const h1Flip = h1Anchor.flipBo;
+  const h1FlipLabel = `H1 ${dir} (flip ${formatTimeShort(h1Flip.time)})`;
+
+  // Post-H1-flip same-direction M15 BO (first one anchors M15 -> M5 chain)
+  const m15AfterH1 = states.M15.breakouts.find(
+    (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime)
+  );
+
+  // M5 VR (first opposite BO on M5 strictly after M15 BO closes)
+  const m5Vr = m15AfterH1
+    ? states.M5.breakouts.find(
+        (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m15AfterH1.closeTime)
+      )
+    : undefined;
+
+  // M5 CF candidates (all same-dir M5 BOs strictly after M5 VR closes; continuations allowed)
+  const m5CfCandidates = m5Vr
+    ? states.M5.breakouts.filter(
+        (b) => b.direction === dir && isStrictlyAfterAnchor(b, m5Vr.closeTime)
+      )
+    : [];
+
+  // -------------------- LOW RISK --------------------
+  let lowResult: TierScanResult;
+  if (!m15AfterH1) {
+    lowResult = {
+      ...emptyLow,
+      stage: `Tunggu M15 BO ${dir}`,
+      chainLabel: `${h1FlipLabel} → tunggu M15 BO ${dir} → M5 VR → M5 CF`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M15 BO ${dir}`, done: false },
+        { label: `M5 VR (${oppDir})`, done: false },
+        { label: `M5 CF (${dir})`, done: false },
+      ],
+      reason: `Menunggu M15 buat BO ${dir} selepas candle H1 tutup (${formatTimeShort(h1Flip.closeTime)} MYT).`,
+    };
+  } else if (!m5Vr) {
+    lowResult = {
+      ...emptyLow,
+      stage: `Tunggu M5 VR (${oppDir})`,
+      chainLabel: `${h1FlipLabel} → M15 BO ${dir} (${formatTimeShort(m15AfterH1.time)}) → tunggu M5 VR → M5 CF`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M15 BO ${dir}`, done: true, time: m15AfterH1.time },
+        { label: `M5 VR (${oppDir})`, done: false },
+        { label: `M5 CF (${dir})`, done: false },
+      ],
+      reason: `M15 sudah sah BO ${dir}. Menunggu BO lawan pertama (VR ${oppDir}) di M5.`,
+    };
+  } else if (m5CfCandidates.length === 0) {
+    lowResult = {
+      ...emptyLow,
+      stage: `Tunggu M5 CF (${dir})`,
+      chainLabel: `${h1FlipLabel} → M15 BO ${dir} (${formatTimeShort(m15AfterH1.time)}) → M5 VR (${formatTimeShort(m5Vr.time)}) → tunggu M5 CF`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M15 BO ${dir}`, done: true, time: m15AfterH1.time },
+        { label: `M5 VR (${oppDir})`, done: true, time: m5Vr.time },
+        { label: `M5 CF (${dir})`, done: false },
+      ],
+      reason: `M5 VR sudah lengkap. Menunggu M5 buat BO ${dir} (CF) untuk mengunci zon entry.`,
+    };
+  } else {
+    let validLowSetup: TradeSetup | null = null;
+    let lastReason: InvalidationReason | undefined;
+
+    for (let i = m5CfCandidates.length - 1; i >= 0; i--) {
+      const cfBo = m5CfCandidates[i];
+      const chainLabel = `${h1FlipLabel} → M15 ${dir} (${formatTimeShort(m15AfterH1.time)}) → M5 VR (${formatTimeShort(m5Vr.time)}) → M5 CF (${formatTimeShort(cfBo.time)})`;
+      const built = buildValidatedSetup({
+        instrument,
+        tier: 'low',
+        direction: dir,
+        directionTf: 'H1',
+        tradeTf: 'M15',
+        triggerTf: 'M5',
+        h1FlipBo: h1Flip,
+        entryBo: cfBo,
+        entryTfCandles: candlesByTf.M5 ?? [],
+        h1Breakouts: states.H1.breakouts,
+        nowMs,
+        hasVr: true,
+        vrTf: 'M5',
+        vrNote: `M5 VR (${oppDir}) disahkan pada ${formatTimeShort(m5Vr.time)} MYT.`,
+        cfNote: `M5 CF (${dir}) disahkan pada ${formatTimeShort(cfBo.time)} MYT.`,
+        sopSummary: `SOP Varian B: H1 flip ${dir} → M15 BO → M5 VR → M5 CF. Zon min 20p, SL +30p, TP 70p.`,
+        chainLabel,
+      });
+      if (built.setup) {
+        validLowSetup = built.setup;
+        break;
+      }
+      if (!lastReason && built.invalidReason) {
+        lastReason = built.invalidReason;
+      }
+    }
+
+    const latestCf = m5CfCandidates[m5CfCandidates.length - 1];
+    const reasonText =
+      lastReason === 'expired'
+        ? `M5 CF (${formatTimeShort(latestCf.time)} MYT) telah tamat tempoh 1 jam tanpa pullback.`
+        : lastReason === 'sl_broken'
+        ? `Zon M5 CF (${formatTimeShort(latestCf.time)} MYT) dibatalkan kerana body candle tutup melepasi SL.`
+        : lastReason === 'tp_hit'
+        ? `Zon M5 CF (${formatTimeShort(latestCf.time)} MYT) sudah mencapai sasaran TP.`
+        : lastReason === 'chain_broken'
+        ? 'Rantaian terbatal oleh flip H1 berlawanan.'
+        : 'Menunggu M5 CF baharu yang sah (TP tidak berada di dalam zon).';
+
+    lowResult = {
+      tier: 'low',
+      tierLabel: TIER_RULES.low.tierLabel,
+      subtitle: TIER_RULES.low.subtitle,
+      setup: validLowSetup,
+      stage: validLowSetup ? validLowSetup.statusLabel : 'Tunggu M5 CF baharu',
+      chainLabel: validLowSetup
+        ? validLowSetup.chainLabel
+        : `${h1FlipLabel} → M15 ${dir} (${formatTimeShort(m15AfterH1.time)}) → M5 VR (${formatTimeShort(m5Vr.time)}) → tunggu M5 CF baharu`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M15 BO ${dir}`, done: true, time: m15AfterH1.time },
+        { label: `M5 VR (${oppDir})`, done: true, time: m5Vr.time },
+        { label: `M5 CF (${dir})`, done: Boolean(validLowSetup), time: latestCf.time },
+      ],
+      reason: validLowSetup ? undefined : reasonText,
+    };
+  }
+
+  // -------------------- MEDIUM RISK (Direct M5 Entry, yields after M5 VR!) --------------------
+  let medResult: TierScanResult;
+  if (!m15AfterH1) {
+    medResult = {
+      ...emptyMed,
+      stage: `Tunggu M15 BO ${dir}`,
+      chainLabel: `${h1FlipLabel} → tunggu M15 BO ${dir} → M5 BO terus`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M15 BO ${dir}`, done: false },
+        { label: `M5 BO ${dir} (pra-VR)`, done: false },
+      ],
+      reason: `Menunggu M15 buat BO ${dir} selepas candle H1 tutup (${formatTimeShort(h1Flip.closeTime)} MYT).`,
+    };
+  } else if (m5Vr) {
+    // CRITICAL NON-OVERLAP RULE: Automatically yield to Low Risk once M5 VR forms!
+    medResult = {
+      tier: 'medium',
+      tierLabel: TIER_RULES.medium.tierLabel,
+      subtitle: TIER_RULES.medium.subtitle,
+      setup: null,
+      stage: 'Diserahkan ke Low Risk',
+      chainLabel: `${h1FlipLabel} → M15 ${dir} (${formatTimeShort(m15AfterH1.time)}) → M5 VR terbentuk (${formatTimeShort(m5Vr.time)})`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M15 BO ${dir}`, done: true, time: m15AfterH1.time },
+        { label: 'M5 VR terbentuk (serah ke Low)', done: true, time: m5Vr.time },
+      ],
+      reason: 'Diserahkan kepada Low Risk (M5 VR telah terbentuk). Tiada zon bertindih dipaparkan.',
+      yieldedToLow: true,
+    };
+  } else {
+    const directM5Bos = states.M5.breakouts.filter(
+      (b) => b.direction === dir && isStrictlyAfterAnchor(b, m15AfterH1.closeTime)
+    );
+    if (directM5Bos.length === 0) {
+      medResult = {
+        ...emptyMed,
+        stage: `Tunggu M5 BO ${dir} (pra-VR)`,
+        chainLabel: `${h1FlipLabel} → M15 BO ${dir} (${formatTimeShort(m15AfterH1.time)}) → tunggu M5 BO ${dir}`,
+        steps: [
+          { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+          { label: `M15 BO ${dir}`, done: true, time: m15AfterH1.time },
+          { label: `M5 BO ${dir} (pra-VR)`, done: false },
+        ],
+        reason: `M5 VR belum terbentuk. Menunggu M5 BO ${dir} terus untuk entry Medium Risk.`,
+      };
+    } else {
+      let validMedSetup: TradeSetup | null = null;
+      let lastReason: InvalidationReason | undefined;
+
+      for (let i = directM5Bos.length - 1; i >= 0; i--) {
+        const m5Bo = directM5Bos[i];
+        const chainLabel = `${h1FlipLabel} → M15 ${dir} (${formatTimeShort(m15AfterH1.time)}) → M5 BO terus (${formatTimeShort(m5Bo.time)})`;
+        const built = buildValidatedSetup({
+          instrument,
+          tier: 'medium',
+          direction: dir,
+          directionTf: 'H1',
+          tradeTf: 'M15',
+          triggerTf: 'M5',
+          h1FlipBo: h1Flip,
+          entryBo: m5Bo,
+          entryTfCandles: candlesByTf.M5 ?? [],
+          h1Breakouts: states.H1.breakouts,
+          nowMs,
+          hasVr: false,
+          vrTf: null,
+          vrNote: 'Entry terus sebelum M5 VR terbentuk (akan diserahkan ke Low Risk jika VR muncul).',
+          cfNote: `M5 BO ${dir} terus disahkan pada ${formatTimeShort(m5Bo.time)} MYT.`,
+          sopSummary: `Medium Risk: H1 flip ${dir} → M15 BO → M5 BO terus (pra-VR). Zon min 20p, SL +30p, TP 70p.`,
+          chainLabel,
+        });
+        if (built.setup) {
+          validMedSetup = built.setup;
+          break;
+        }
+        if (!lastReason && built.invalidReason) {
+          lastReason = built.invalidReason;
+        }
+      }
+
+      const latestDirect = directM5Bos[directM5Bos.length - 1];
+      const reasonText =
+        lastReason === 'expired'
+          ? `M5 BO terus (${formatTimeShort(latestDirect.time)} MYT) tamat tempoh 1 jam tanpa pullback.`
+          : lastReason === 'sl_broken'
+          ? `Zon M5 BO terus (${formatTimeShort(latestDirect.time)} MYT) dibatalkan (body candle tutup lepas SL).`
+          : lastReason === 'tp_hit'
+          ? `Zon M5 BO terus (${formatTimeShort(latestDirect.time)} MYT) sudah kena TP.`
+          : 'Menunggu M5 BO terus yang sah sebelum M5 VR terbentuk.';
+
+      medResult = {
+        tier: 'medium',
+        tierLabel: TIER_RULES.medium.tierLabel,
+        subtitle: TIER_RULES.medium.subtitle,
+        setup: validMedSetup,
+        stage: validMedSetup ? validMedSetup.statusLabel : 'Tunggu M5 BO terus baharu',
+        chainLabel: validMedSetup
+          ? validMedSetup.chainLabel
+          : `${h1FlipLabel} → M15 ${dir} (${formatTimeShort(m15AfterH1.time)}) → tunggu M5 BO baharu`,
+        steps: [
+          { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+          { label: `M15 BO ${dir}`, done: true, time: m15AfterH1.time },
+          { label: `M5 BO ${dir} (pra-VR)`, done: Boolean(validMedSetup), time: latestDirect.time },
+        ],
+        reason: validMedSetup ? undefined : reasonText,
+      };
+    }
+  }
+
+  // -------------------- HIGH RISK (Early M1 Confirmation: H1 -> M5 -> M1 VR -> M1 CF) --------------------
+  const m5AfterH1 = states.M5.breakouts.find(
+    (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime)
+  );
+  const m1Vr = m5AfterH1
+    ? states.M1.breakouts.find(
+        (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m5AfterH1.closeTime)
+      )
+    : undefined;
+  const m1CfCandidates = m1Vr
+    ? states.M1.breakouts.filter(
+        (b) => b.direction === dir && isStrictlyAfterAnchor(b, m1Vr.closeTime)
+      )
+    : [];
+
+  let highResult: TierScanResult;
+  if (!m5AfterH1) {
+    highResult = {
+      ...emptyHigh,
+      stage: `Tunggu M5 BO ${dir}`,
+      chainLabel: `${h1FlipLabel} → tunggu M5 BO ${dir} → M1 VR → M1 CF`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M5 BO ${dir}`, done: false },
+        { label: `M1 VR (${oppDir})`, done: false },
+        { label: `M1 CF (${dir})`, done: false },
+      ],
+      reason: `Menunggu M5 buat BO ${dir} selepas candle H1 tutup (${formatTimeShort(h1Flip.closeTime)} MYT).`,
+    };
+  } else if (!m1Vr) {
+    highResult = {
+      ...emptyHigh,
+      stage: `Tunggu M1 VR (${oppDir})`,
+      chainLabel: `${h1FlipLabel} → M5 BO ${dir} (${formatTimeShort(m5AfterH1.time)}) → tunggu M1 VR → M1 CF`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M5 BO ${dir}`, done: true, time: m5AfterH1.time },
+        { label: `M1 VR (${oppDir})`, done: false },
+        { label: `M1 CF (${dir})`, done: false },
+      ],
+      reason: `M5 sudah sah BO ${dir}. Menunggu BO lawan pertama (VR ${oppDir}) di M1.`,
+    };
+  } else if (m1CfCandidates.length === 0) {
+    highResult = {
+      ...emptyHigh,
+      stage: `Tunggu M1 CF (${dir})`,
+      chainLabel: `${h1FlipLabel} → M5 BO ${dir} (${formatTimeShort(m5AfterH1.time)}) → M1 VR (${formatTimeShort(m1Vr.time)}) → tunggu M1 CF`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M5 BO ${dir}`, done: true, time: m5AfterH1.time },
+        { label: `M1 VR (${oppDir})`, done: true, time: m1Vr.time },
+        { label: `M1 CF (${dir})`, done: false },
+      ],
+      reason: `M1 VR sudah lengkap. Menunggu M1 buat BO ${dir} (CF) untuk entry ketat.`,
+    };
+  } else {
+    let validHighSetup: TradeSetup | null = null;
+    let lastReason: InvalidationReason | undefined;
+
+    for (let i = m1CfCandidates.length - 1; i >= 0; i--) {
+      const m1Cf = m1CfCandidates[i];
+      const chainLabel = `${h1FlipLabel} → M5 ${dir} (${formatTimeShort(m5AfterH1.time)}) → M1 VR (${formatTimeShort(m1Vr.time)}) → M1 CF (${formatTimeShort(m1Cf.time)})`;
+      const built = buildValidatedSetup({
+        instrument,
+        tier: 'high',
+        direction: dir,
+        directionTf: 'H1',
+        tradeTf: 'M5',
+        triggerTf: 'M1',
+        h1FlipBo: h1Flip,
+        entryBo: m1Cf,
+        entryTfCandles: candlesByTf.M1 ?? [],
+        h1Breakouts: states.H1.breakouts,
+        nowMs,
+        hasVr: true,
+        vrTf: 'M1',
+        vrNote: `M1 VR (${oppDir}) disahkan pada ${formatTimeShort(m1Vr.time)} MYT.`,
+        cfNote: `M1 CF (${dir}) disahkan pada ${formatTimeShort(m1Cf.time)} MYT.`,
+        sopSummary: `High Risk (Entry Awal M1): H1 flip ${dir} → M5 BO → M1 VR → M1 CF. Zon min 10p, SL +15p, TP 40p.`,
+        chainLabel,
+      });
+      if (built.setup) {
+        validHighSetup = built.setup;
+        break;
+      }
+      if (!lastReason && built.invalidReason) {
+        lastReason = built.invalidReason;
+      }
+    }
+
+    const latestM1Cf = m1CfCandidates[m1CfCandidates.length - 1];
+    const reasonText =
+      lastReason === 'expired'
+        ? `M1 CF (${formatTimeShort(latestM1Cf.time)} MYT) tamat tempoh 1 jam tanpa pullback.`
+        : lastReason === 'sl_broken'
+        ? `Zon M1 CF (${formatTimeShort(latestM1Cf.time)} MYT) dibatalkan (body candle tutup lepas SL).`
+        : lastReason === 'tp_hit'
+        ? `Zon M1 CF (${formatTimeShort(latestM1Cf.time)} MYT) sudah mencapai sasaran TP.`
+        : 'Menunggu M1 CF baharu yang sah (TP tidak berada di dalam zon).';
+
+    highResult = {
+      tier: 'high',
+      tierLabel: TIER_RULES.high.tierLabel,
+      subtitle: TIER_RULES.high.subtitle,
+      setup: validHighSetup,
+      stage: validHighSetup ? validHighSetup.statusLabel : 'Tunggu M1 CF baharu',
+      chainLabel: validHighSetup
+        ? validHighSetup.chainLabel
+        : `${h1FlipLabel} → M5 ${dir} (${formatTimeShort(m5AfterH1.time)}) → M1 VR (${formatTimeShort(m1Vr.time)}) → tunggu M1 CF baharu`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M5 BO ${dir}`, done: true, time: m5AfterH1.time },
+        { label: `M1 VR (${oppDir})`, done: true, time: m1Vr.time },
+        { label: `M1 CF (${dir})`, done: Boolean(validHighSetup), time: latestM1Cf.time },
+      ],
+      reason: validHighSetup ? undefined : reasonText,
+    };
+  }
+
+  return {
+    states,
+    h1Segments,
+    h1Anchor,
+    tiers: {
+      low: lowResult,
+      medium: medResult,
+      high: highResult,
+    },
+    setups: {
+      low: lowResult.setup,
+      medium: medResult.setup,
+      high: highResult.setup,
+    },
+    candleCueDaily: states.D1.direction,
+    candleCueHourly: states.H1.direction,
+  };
+}
+
+/**
+ * Computes exact USD risk for a given SL distance and lot size.
+ * Matches Kelas 2 PDF p.16 table (e.g., Gold 18 pip @ 0.01 lot = $1.80, @ 0.10 lot = $18).
+ */
+export function calculateLotRisk(
+  slPips: number,
+  lotSize: number,
+  instrument: InstrumentId
+): number {
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  const lotMultiplier = lotSize / 0.01;
+  return Math.round(slPips * cfg.pipValuePer001Lot * lotMultiplier * 100) / 100;
+}
+
+export interface TrackedReconcileResult {
+  nextTracked: Partial<Record<RiskTier, TradeSetup>>;
+  resolved: HistoryEntry[];
+  newlyActivated: TradeSetup[];
+}
+
+/**
+ * Independent per-tier lifecycle tracker.
+ * - Each tier tracks its own unique setup ID independently (1 SL never logs 3 fake losses).
+ * - Only records a TP/SL HistoryEntry when a setup that ACTUALLY entered the zone hits TP or SL.
+ * - Completed/expired/broken setups are immediately cleared so stale zones never stay active.
+ */
+export function reconcileTrackedSetups(
+  previousTracked: Partial<Record<RiskTier, TradeSetup>> | undefined,
+  candidates: Record<RiskTier, TradeSetup | null>,
+  latestCandleByTf: Partial<Record<Timeframe, Pick<Candle, 'high' | 'low' | 'close' | 'complete'> | null>>,
+  nowMs: number = Date.now(),
+  resolvedIds: Set<string> = new Set(),
+  emitNewAlerts: boolean = true
+): TrackedReconcileResult {
+  const tiers: RiskTier[] = ['low', 'medium', 'high'];
+  const nextTracked: Partial<Record<RiskTier, TradeSetup>> = {};
+  const resolved: HistoryEntry[] = [];
+  const newlyActivated: TradeSetup[] = [];
+
+  for (const tier of tiers) {
+    const prev = previousTracked?.[tier];
+    const cand = candidates[tier];
+
+    if (prev && !resolvedIds.has(prev.id)) {
+      const candle = latestCandleByTf[prev.triggerTf] ?? latestCandleByTf.M5 ?? null;
+      const outcome = candle && prev.enteredZone ? evaluateSetupOutcome(prev, candle) : null;
+
+      if (outcome) {
+        resolvedIds.add(prev.id);
+        const pips = outcome === 'TP' ? prev.tpPips : -prev.slPips;
+        resolved.push({
+          id: `res-${prev.id}`,
+          instrument: prev.instrument,
+          symbol: prev.symbol,
+          riskTier: prev.riskTier,
+          direction: prev.direction,
+          directionTf: prev.directionTf,
+          tradeTf: prev.triggerTf,
+          entryPrice: prev.entryPrice,
+          zoneTop: prev.zoneTop,
+          zoneBottom: prev.zoneBottom,
+          tpPrice: prev.tpPrice,
+          slPrice: prev.slPrice,
+          outcome,
+          pips,
+          openedAt: prev.createdAt,
+          closedAt: nowMs,
+          note: `${prev.tierLabel} · ${prev.chainLabel}`,
+        });
+      }
+    }
+
+    if (cand && !resolvedIds.has(cand.id)) {
+      if (!prev || prev.id !== cand.id) {
+        nextTracked[tier] = cand;
+        if (emitNewAlerts) {
+          newlyActivated.push(cand);
+        }
+      } else {
+        // Keep exact locked zone/entry/TP/SL prices; only refresh enteredZone status
+        nextTracked[tier] = {
+          ...prev,
+          enteredZone: prev.enteredZone || cand.enteredZone,
+          status: prev.enteredZone || cand.enteredZone ? 'AKTIF' : 'SEDIA',
+          statusLabel:
+            prev.enteredZone || cand.enteredZone
+              ? 'Dalam Zon (Entry Aktif)'
+              : 'Tunggu Pullback Ke Zon',
+          zoneActionLabel:
+            prev.enteredZone || cand.enteredZone
+              ? 'Harga sudah masuk zon'
+              : `Tamat ${formatTimeShort(prev.expiresAt)} MYT`,
+        };
+      }
+    }
+  }
+
+  return { nextTracked, resolved, newlyActivated };
+}
+
+/**
+ * Checks whether a candle touched a setup's TP or SL (conservative SL priority).
+ */
+export function evaluateSetupOutcome(
+  setup: Pick<TradeSetup, 'direction' | 'tpPrice' | 'slPrice'>,
+  candle: Pick<Candle, 'high' | 'low'>
+): TradeOutcome | null {
+  if (setup.direction === 'BUY') {
+    if (candle.low <= setup.slPrice) return 'SL';
+    if (candle.high >= setup.tpPrice) return 'TP';
+  } else {
+    if (candle.high >= setup.slPrice) return 'SL';
+    if (candle.low <= setup.tpPrice) return 'TP';
+  }
+  return null;
+}
+
+function summarizePeriod(entries: readonly HistoryEntry[]): WinratePeriod {
+  const tiers: RiskTier[] = ['low', 'medium', 'high'];
+  const byTier = {} as Record<RiskTier, TierWinrate>;
+
+  for (const t of tiers) {
+    const sub = entries.filter((e) => e.riskTier === t);
+    const wins = sub.filter((e) => e.outcome === 'TP').length;
+    const losses = sub.filter((e) => e.outcome === 'SL').length;
+    const total = wins + losses;
+    byTier[t] = {
+      tier: t,
+      wins,
+      losses,
+      total,
+      winrate: total > 0 ? Math.round((wins / total) * 1000) / 10 : 0,
+      netPips: Math.round(sub.reduce((acc, e) => acc + e.pips, 0) * 10) / 10,
+    };
+  }
+
+  const wins = entries.filter((e) => e.outcome === 'TP').length;
+  const losses = entries.filter((e) => e.outcome === 'SL').length;
+  const total = wins + losses;
+
+  const goldEntries = entries.filter((e) => e.instrument === 'XAU_USD');
+  const goldWins = goldEntries.filter((e) => e.outcome === 'TP').length;
+  const goldWinrate =
+    goldEntries.length > 0 ? Math.round((goldWins / goldEntries.length) * 1000) / 10 : 0;
+
+  const wtiEntries = entries.filter((e) => e.instrument === 'WTICO_USD');
+  const wtiWins = wtiEntries.filter((e) => e.outcome === 'TP').length;
+  const wtiWinrate =
+    wtiEntries.length > 0 ? Math.round((wtiWins / wtiEntries.length) * 1000) / 10 : 0;
+
+  return {
+    wins,
+    losses,
+    total,
+    winrate: total > 0 ? Math.round((wins / total) * 1000) / 10 : 0,
+    netPips: Math.round(entries.reduce((acc, e) => acc + e.pips, 0) * 10) / 10,
+    goldWinrate,
+    wtiWinrate,
+    byTier,
+  };
+}
+
+/**
+ * Computes daily and monthly winrate statistics using Malaysia Time (MYT, UTC+8).
+ */
+export function computeWinrate(
+  history: readonly HistoryEntry[],
+  nowMs: number
+): WinrateStats {
+  const nowMyt = new Date(nowMs + MYT_OFFSET_MS);
+  const year = nowMyt.getUTCFullYear();
+  const month = nowMyt.getUTCMonth();
+  const day = nowMyt.getUTCDate();
+
+  const dailyEntries = history.filter((e) => {
+    const d = new Date(e.closedAt + MYT_OFFSET_MS);
+    return (
+      d.getUTCFullYear() === year &&
+      d.getUTCMonth() === month &&
+      d.getUTCDate() === day
+    );
+  });
+
+  const monthlyEntries = history.filter((e) => {
+    const d = new Date(e.closedAt + MYT_OFFSET_MS);
+    return d.getUTCFullYear() === year && d.getUTCMonth() === month;
+  });
+
+  return {
+    daily: summarizePeriod(dailyEntries),
+    monthly: summarizePeriod(monthlyEntries),
+  };
+}
+
+export function formatPrice(price: number, instrument: InstrumentId): string {
+  const decimals = INSTRUMENT_CONFIG[instrument].decimals;
+  return price.toFixed(decimals);
+}
+
+export function formatSignedPips(pips: number): string {
+  const rounded = Math.round(pips * 10) / 10;
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(rounded % 1 === 0 ? 0 : 1)} pip`;
+}
+
+/**
+ * Always formats time in Malaysia Time (MYT, UTC+8 / Asia/Kuala_Lumpur).
+ */
+export function formatTimeShort(ms: number): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kuala_Lumpur',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+/**
+ * Always formats date & time in Malaysia Time (MYT, UTC+8 / Asia/Kuala_Lumpur).
+ */
+export function formatDateTimeShort(ms: number): string {
+  const parts = new Intl.DateTimeFormat('ms-MY', {
+    timeZone: 'Asia/Kuala_Lumpur',
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(ms));
+
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${get('day')} ${get('month')}, ${get('hour')}:${get('minute')} MYT`;
+}

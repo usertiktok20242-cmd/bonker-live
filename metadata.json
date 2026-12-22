@@ -1,0 +1,6 @@
+{
+  "name": "Bonker Live — Gold & WTI Chart",
+  "description": "Carta live Gold (XAUUSD) dan WTI (WTICOUSD) berteraskan SOP Bonker dengan MA1 biru tua, zon entry TP/SL, kolum risiko Low/Medium/High, notifikasi setup, sejarah 5 trade, serta winrate harian dan bulanan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

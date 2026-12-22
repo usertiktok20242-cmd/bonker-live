@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "Bonker Live — Scanner MTF Gold & WTI",
+  "short_name": "Bonker Live",
+  "description": "Carta live Gold (OANDA:XAUUSD) dan WTI (OANDA:WTICOUSD) berteraskan Teknik Bonker MTF Varian B dengan notifikasi Web Push sebenar.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#FFFFFF",
+  "theme_color": "#1E3A8A",
+  "orientation": "portrait-primary",
+  "lang": "ms-MY",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
