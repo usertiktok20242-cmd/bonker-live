@@ -563,13 +563,16 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
   const dir = h1Anchor.direction;
   const oppDir = dir === "BUY" ? "SELL" : "BUY";
   const h1Flip = h1Anchor.flipBo;
-  const h1FlipLabel = `H1 ${dir} (flip ${formatTimeShort(h1Flip.time)})`;
-  const m15AfterH1 = states.M15.breakouts.find(
+  const h1LatestBo = h1Anchor.breakouts[h1Anchor.breakouts.length - 1] ?? h1Flip;
+  const h1FlipLabel = h1LatestBo.time !== h1Flip.time ? `H1 ${dir} (flip ${formatTimeShort(h1Flip.time)} \xB7 BO ${formatTimeShort(h1LatestBo.time)})` : `H1 ${dir} (flip ${formatTimeShort(h1Flip.time)})`;
+  const m15AfterH1List = states.M15.breakouts.filter(
     (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime)
   );
-  const m5Vr = m15AfterH1 ? states.M5.breakouts.find(
+  const m15AfterH1 = m15AfterH1List.length > 0 ? m15AfterH1List[m15AfterH1List.length - 1] : void 0;
+  const m5VrList = m15AfterH1 ? states.M5.breakouts.filter(
     (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m15AfterH1.closeTime)
-  ) : void 0;
+  ) : [];
+  const m5Vr = m5VrList.length > 0 ? m5VrList[m5VrList.length - 1] : void 0;
   const m5CfCandidates = m5Vr ? states.M5.breakouts.filter(
     (b) => b.direction === dir && isStrictlyAfterAnchor(b, m5Vr.closeTime)
   ) : [];
@@ -760,12 +763,14 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
       };
     }
   }
-  const m5AfterH1 = states.M5.breakouts.find(
+  const m5AfterH1List = states.M5.breakouts.filter(
     (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime)
   );
-  const m1Vr = m5AfterH1 ? states.M1.breakouts.find(
+  const m5AfterH1 = m5AfterH1List.length > 0 ? m5AfterH1List[m5AfterH1List.length - 1] : void 0;
+  const m1VrList = m5AfterH1 ? states.M1.breakouts.filter(
     (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m5AfterH1.closeTime)
-  ) : void 0;
+  ) : [];
+  const m1Vr = m1VrList.length > 0 ? m1VrList[m1VrList.length - 1] : void 0;
   const m1CfCandidates = m1Vr ? states.M1.breakouts.filter(
     (b) => b.direction === dir && isStrictlyAfterAnchor(b, m1Vr.closeTime)
   ) : [];

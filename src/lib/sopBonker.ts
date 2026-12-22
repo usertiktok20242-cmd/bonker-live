@@ -790,21 +790,28 @@ export function scanVariantBSetups(
   const dir = h1Anchor.direction;
   const oppDir: 'BUY' | 'SELL' = dir === 'BUY' ? 'SELL' : 'BUY';
   const h1Flip = h1Anchor.flipBo;
-  const h1FlipLabel = `H1 ${dir} (flip ${formatTimeShort(h1Flip.time)})`;
+  const h1LatestBo = h1Anchor.breakouts[h1Anchor.breakouts.length - 1] ?? h1Flip;
+  const h1FlipLabel =
+    h1LatestBo.time !== h1Flip.time
+      ? `H1 ${dir} (flip ${formatTimeShort(h1Flip.time)} · BO ${formatTimeShort(h1LatestBo.time)})`
+      : `H1 ${dir} (flip ${formatTimeShort(h1Flip.time)})`;
 
-  // Post-H1-flip same-direction M15 BO (first one anchors M15 -> M5 chain)
-  const m15AfterH1 = states.M15.breakouts.find(
+  // Latest post-H1-flip same-direction M15 BO (Variant B: H1 flip sets direction, track latest M15 structure)
+  const m15AfterH1List = states.M15.breakouts.filter(
     (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime)
   );
+  const m15AfterH1 =
+    m15AfterH1List.length > 0 ? m15AfterH1List[m15AfterH1List.length - 1] : undefined;
 
-  // M5 VR (first opposite BO on M5 strictly after M15 BO closes)
-  const m5Vr = m15AfterH1
-    ? states.M5.breakouts.find(
+  // Latest M5 VR (opposite BO on M5 strictly after the latest M15 BO closes)
+  const m5VrList = m15AfterH1
+    ? states.M5.breakouts.filter(
         (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m15AfterH1.closeTime)
       )
-    : undefined;
+    : [];
+  const m5Vr = m5VrList.length > 0 ? m5VrList[m5VrList.length - 1] : undefined;
 
-  // M5 CF candidates (all same-dir M5 BOs strictly after M5 VR closes; continuations allowed)
+  // M5 CF candidates (all same-dir M5 BOs strictly after the latest M5 VR closes; continuations allowed)
   const m5CfCandidates = m5Vr
     ? states.M5.breakouts.filter(
         (b) => b.direction === dir && isStrictlyAfterAnchor(b, m5Vr.closeTime)
@@ -1030,14 +1037,19 @@ export function scanVariantBSetups(
   }
 
   // -------------------- HIGH RISK (Early M1 Confirmation: H1 -> M5 -> M1 VR -> M1 CF) --------------------
-  const m5AfterH1 = states.M5.breakouts.find(
+  const m5AfterH1List = states.M5.breakouts.filter(
     (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime)
   );
-  const m1Vr = m5AfterH1
-    ? states.M1.breakouts.find(
+  const m5AfterH1 =
+    m5AfterH1List.length > 0 ? m5AfterH1List[m5AfterH1List.length - 1] : undefined;
+
+  const m1VrList = m5AfterH1
+    ? states.M1.breakouts.filter(
         (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m5AfterH1.closeTime)
       )
-    : undefined;
+    : [];
+  const m1Vr = m1VrList.length > 0 ? m1VrList[m1VrList.length - 1] : undefined;
+
   const m1CfCandidates = m1Vr
     ? states.M1.breakouts.filter(
         (b) => b.direction === dir && isStrictlyAfterAnchor(b, m1Vr.closeTime)
