@@ -1,11 +1,29 @@
 import { useEffect, useState } from 'react';
-import { Bell, BellRing, CheckCircle2, Download, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { Bell, BellRing, CheckCircle2, Download, Send, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import type { PushPreferences, RiskTier } from '../types/trading';
 import { isWebPushSupported, type NotificationPermissionState } from '../utils/notifications';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+
+interface TelegramStatus {
+  configured: boolean;
+  hasToken: boolean;
+  hasChatId: boolean;
+  tiers: Record<RiskTier, boolean>;
+}
+
+async function fetchTelegramStatus(): Promise<TelegramStatus | null> {
+  try {
+    const res = await fetch('/api/telegram/status', { cache: 'no-store' });
+    if (!res.ok) return null;
+    return (await res.json()) as TelegramStatus;
+  } catch {
+    return null;
+  }
 }
 
 interface NotificationModalProps {
@@ -76,6 +94,61 @@ export function NotificationModal({
   onToggleTier,
   onSendTest,
 }: NotificationModalProps) {
+  const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(null);
+  const [telegramStatusLoaded, setTelegramStatusLoaded] = useState(false);
+  const [telegramBusy, setTelegramBusy] = useState(false);
+  const [telegramMessage, setTelegramMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setTelegramMessage(null);
+    fetchTelegramStatus().then((status) => {
+      if (!active) return;
+      setTelegramStatus(status);
+      setTelegramStatusLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [open]);
+
+  const telegramConfigured = telegramStatus?.configured === true;
+
+  const handleTelegramTest = async () => {
+    setTelegramBusy(true);
+    setTelegramMessage(null);
+    try {
+      const res = await fetch('/api/telegram/test', { method: 'POST' });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
+      setTelegramMessage({
+        ok: Boolean(data?.ok),
+        text: data?.message || (res.ok ? 'Tiada respons daripada pelayan.' : `Ralat pelayan (HTTP ${res.status}).`),
+      });
+    } catch {
+      setTelegramMessage({ ok: false, text: 'Tidak dapat menghubungi pelayan.' });
+    } finally {
+      setTelegramBusy(false);
+    }
+  };
+
+  const handleToggleTier = (tier: RiskTier) => {
+    onToggleTier(tier);
+    if (!telegramConfigured) return;
+    const nextTiers = { ...pushPrefs.tiers, [tier]: !pushPrefs.tiers[tier] };
+    fetch('/api/telegram/preferences', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tiers: nextTiers }),
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as { tiers?: Record<RiskTier, boolean> };
+        if (data.tiers) setTelegramStatus((prev) => (prev ? { ...prev, tiers: data.tiers! } : prev));
+      })
+      .catch(() => {});
+  };
+
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isStandalone, setIsStandalone] = useState(false);
 
@@ -126,7 +199,7 @@ export function NotificationModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-xl border border-[#E2E8F0] bg-white shadow-xl"
+        className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-xl border border-[#E2E8F0] bg-white shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between border-b border-[#E2E8F0] px-5 py-4">
@@ -154,6 +227,72 @@ export function NotificationModal({
         </div>
 
         <div className="space-y-4 px-5 py-4 text-xs">
+          {/* Telegram Notification */}
+          <div
+            className="rounded-lg border border-[#BAE6FD] bg-[#F0F9FF] p-3.5"
+            data-testid="telegram-card"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <Send className="mt-0.5 h-4 w-4 shrink-0 text-[#0284C7]" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="font-semibold text-[#0F172A]">Telegram Notification</div>
+                  <div className="mt-0.5 text-[11px] text-[#64748B]">
+                    Makluman setup baharu dihantar terus ke Telegram anda
+                  </div>
+                </div>
+              </div>
+              <span
+                data-testid="telegram-status-badge"
+                className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                  telegramConfigured
+                    ? 'bg-[#DCFCE7] text-[#15803D]'
+                    : 'bg-[#F1F5F9] text-[#475569]'
+                }`}
+              >
+                {!telegramStatusLoaded
+                  ? 'Telegram: Menyemak…'
+                  : telegramConfigured
+                    ? 'Telegram: Aktif'
+                    : 'Telegram: Belum disambung'}
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-center gap-2">
+              <button
+                type="button"
+                disabled={telegramBusy || !telegramConfigured}
+                data-testid="telegram-test-btn"
+                onClick={handleTelegramTest}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#0284C7]/40 bg-white px-3 py-1.5 text-xs font-semibold text-[#0369A1] transition-colors hover:bg-[#E0F2FE] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                {telegramBusy ? 'Menghantar…' : 'Uji Telegram'}
+              </button>
+              {telegramConfigured && telegramStatus && (
+                <span className="text-[11px] text-[#475569]">
+                  Tahap aktif:{' '}
+                  {(['low', 'medium', 'high'] as RiskTier[])
+                    .filter((t) => telegramStatus.tiers[t])
+                    .map((t) => t[0].toUpperCase() + t.slice(1))
+                    .join(', ') || 'Tiada'}
+                </span>
+              )}
+            </div>
+            {telegramMessage && (
+              <div
+                data-testid="telegram-test-result"
+                className={`mt-2.5 flex items-start gap-2 rounded-md border px-3 py-2 text-[11px] ${
+                  telegramMessage.ok
+                    ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                    : 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
+                }`}
+              >
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{telegramMessage.text}</span>
+              </div>
+            )}
+          </div>
+
           {/* Master Push Toggle */}
           <div className="flex items-center justify-between gap-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
             <div>
@@ -215,7 +354,7 @@ export function NotificationModal({
                       type="checkbox"
                       checked={enabled}
                       data-testid={`push-tier-${row.tier}`}
-                      onChange={() => onToggleTier(row.tier)}
+                      onChange={() => handleToggleTier(row.tier)}
                       className="h-4 w-4 shrink-0 cursor-pointer accent-[#1E3A8A]"
                     />
                   </label>

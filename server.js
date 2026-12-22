@@ -1523,6 +1523,127 @@ async function broadcastWebPush(payload, options) {
   }
   return { sent, total: pushSubscriptions.size };
 }
+var TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
+var TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID ?? "").trim();
+var TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+var TELEGRAM_PREFS_FILE = path.resolve(DATA_DIR, "telegram-preferences.json");
+var TELEGRAM_SENT_FILE = path.resolve(DATA_DIR, "telegram-sent-ids.json");
+var TELEGRAM_SENT_IDS_MAX = 500;
+var TELEGRAM_TEST_TEXT = "\u2705 Ujian Notifikasi Bonker Live berjaya! Pelayan Render sedang mengimbas setup Gold & WTI setiap 60 saat.";
+function parseTelegramTiersEnv() {
+  const raw = (process.env.TELEGRAM_TIERS ?? "").trim();
+  if (!raw) return { low: true, medium: true, high: true };
+  const parts = new Set(
+    raw.split(",").map((p) => p.trim().toLowerCase().replace(/\s*risk$/, "")).filter(Boolean)
+  );
+  return { low: parts.has("low"), medium: parts.has("medium"), high: parts.has("high") };
+}
+function loadTelegramTiers() {
+  const defaults = parseTelegramTiersEnv();
+  try {
+    if (fs.existsSync(TELEGRAM_PREFS_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(TELEGRAM_PREFS_FILE, "utf8"));
+      return {
+        low: typeof saved.low === "boolean" ? saved.low : defaults.low,
+        medium: typeof saved.medium === "boolean" ? saved.medium : defaults.medium,
+        high: typeof saved.high === "boolean" ? saved.high : defaults.high
+      };
+    }
+  } catch {
+  }
+  return defaults;
+}
+var telegramTiers = loadTelegramTiers();
+function saveTelegramTiers() {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(TELEGRAM_PREFS_FILE, JSON.stringify(telegramTiers, null, 2), { mode: 384 });
+  } catch {
+  }
+}
+var telegramSentIds = /* @__PURE__ */ new Set();
+try {
+  if (fs.existsSync(TELEGRAM_SENT_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(TELEGRAM_SENT_FILE, "utf8"));
+    if (Array.isArray(saved)) {
+      for (const id of saved) if (typeof id === "string") telegramSentIds.add(id);
+    }
+  }
+} catch {
+}
+function rememberTelegramSentId(id) {
+  telegramSentIds.add(id);
+  while (telegramSentIds.size > TELEGRAM_SENT_IDS_MAX) {
+    const first = telegramSentIds.values().next().value;
+    if (!first) break;
+    telegramSentIds.delete(first);
+  }
+  try {
+    ensureDataDir();
+    fs.writeFileSync(TELEGRAM_SENT_FILE, JSON.stringify(Array.from(telegramSentIds)), { mode: 384 });
+  } catch {
+  }
+}
+function escapeTelegramHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+async function sendTelegramMessage(text) {
+  if (!TELEGRAM_CONFIGURED) {
+    return {
+      ok: false,
+      message: "Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan."
+    };
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: TELEGRAM_CHAT_ID,
+        text,
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      }),
+      signal: AbortSignal.timeout(15e3)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      return { ok: true, message: "Mesej Telegram berjaya dihantar." };
+    }
+    const reason = typeof data.description === "string" ? data.description.slice(0, 200) : `HTTP ${res.status}`;
+    console.warn(`[Telegram] Gagal menghantar mesej: ${reason}`);
+    return { ok: false, message: `Telegram menolak mesej: ${reason}` };
+  } catch {
+    console.warn("[Telegram] Ralat rangkaian semasa menghantar mesej.");
+    return { ok: false, message: "Ralat rangkaian semasa menghubungi Telegram." };
+  }
+}
+function buildTelegramSetupMessage(setup) {
+  const instrumentLabel = setup.instrument === "XAU_USD" ? "XAU/USD" : "WTI";
+  const dirEmoji = setup.direction === "BUY" ? "\u{1F7E2}" : "\u{1F534}";
+  const e = escapeTelegramHtml;
+  return [
+    `\u{1F514} <b>Setup Baru \xB7 Bonker Live</b>`,
+    ``,
+    `<b>Instrumen:</b> ${e(instrumentLabel)}`,
+    `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)}`,
+    `<b>Tahap Risiko:</b> ${e(setup.tierLabel)}`,
+    `<b>Status:</b> ${e(setup.statusLabel)}`,
+    ``,
+    `<b>Zon Entry:</b> ${e(formatPrice(setup.zoneBottom, setup.instrument))} \u2013 ${e(formatPrice(setup.zoneTop, setup.instrument))}`,
+    `<b>SL:</b> ${e(formatPrice(setup.slPrice, setup.instrument))}`,
+    `<b>TP:</b> ${e(formatPrice(setup.tpPrice, setup.instrument))}`,
+    ``,
+    `<b>Rantaian:</b> ${e(setup.chainLabel)}`
+  ].join("\n");
+}
+async function notifyTelegramSetup(setup) {
+  if (!TELEGRAM_CONFIGURED) return;
+  if (!telegramTiers[setup.riskTier]) return;
+  if (telegramSentIds.has(setup.id)) return;
+  rememberTelegramSentId(setup.id);
+  await sendTelegramMessage(buildTelegramSetupMessage(setup));
+}
 async function runBackgroundSetupScan() {
   const nowMs = Date.now();
   for (const instrument of ALLOWED_INSTRUMENTS) {
@@ -1556,8 +1677,10 @@ async function runBackgroundSetupScan() {
       if (!setup) continue;
       if (!scannerInitialized) {
         rememberSentId(setup.id);
+        if (TELEGRAM_CONFIGURED && !telegramSentIds.has(setup.id)) rememberTelegramSentId(setup.id);
         continue;
       }
+      await notifyTelegramSetup(setup);
       if (sentSetupIds.has(setup.id)) continue;
       rememberSentId(setup.id);
       await broadcastWebPush(
@@ -1633,6 +1756,39 @@ app.post("/api/push/test", async (req, res) => {
     total: result.total,
     mode: result.sent > 0 ? "web-push" : "no-subscriber"
   });
+});
+app.get("/api/telegram/status", (_req, res) => {
+  res.json({
+    configured: TELEGRAM_CONFIGURED,
+    hasToken: Boolean(TELEGRAM_BOT_TOKEN),
+    hasChatId: Boolean(TELEGRAM_CHAT_ID),
+    tiers: { ...telegramTiers }
+  });
+});
+app.post("/api/telegram/test", async (_req, res) => {
+  if (!TELEGRAM_CONFIGURED) {
+    res.json({
+      ok: false,
+      message: "Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan."
+    });
+    return;
+  }
+  const result = await sendTelegramMessage(escapeTelegramHtml(TELEGRAM_TEST_TEXT));
+  res.json({
+    ok: result.ok,
+    message: result.ok ? TELEGRAM_TEST_TEXT : result.message
+  });
+});
+app.post("/api/telegram/preferences", (req, res) => {
+  const body = req.body ?? {};
+  const src = body.tiers && typeof body.tiers === "object" ? body.tiers : body;
+  const next = { ...telegramTiers };
+  for (const tier of ["low", "medium", "high"]) {
+    if (typeof src[tier] === "boolean") next[tier] = src[tier];
+  }
+  telegramTiers = next;
+  saveTelegramTiers();
+  res.json({ ok: true, tiers: { ...telegramTiers } });
 });
 app.get("/api/market/status", (_req, res) => {
   if (HAS_OANDA_KEY) {

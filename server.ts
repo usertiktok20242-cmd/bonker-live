@@ -13,6 +13,7 @@ import type {
   MultiTfResponse,
   RiskTier,
   Timeframe,
+  TradeSetup,
 } from './src/types/trading.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -842,6 +843,154 @@ async function broadcastWebPush(
   return { sent, total: pushSubscriptions.size };
 }
 
+// ---------------------------------------------------------------------------
+// Telegram Bot notifications (optional; enabled via TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)
+// ---------------------------------------------------------------------------
+
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
+const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID ?? '').trim();
+const TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+const TELEGRAM_PREFS_FILE = path.resolve(DATA_DIR, 'telegram-preferences.json');
+const TELEGRAM_SENT_FILE = path.resolve(DATA_DIR, 'telegram-sent-ids.json');
+const TELEGRAM_SENT_IDS_MAX = 500;
+const TELEGRAM_TEST_TEXT =
+  '✅ Ujian Notifikasi Bonker Live berjaya! Pelayan Render sedang mengimbas setup Gold & WTI setiap 60 saat.';
+
+function parseTelegramTiersEnv(): Record<RiskTier, boolean> {
+  const raw = (process.env.TELEGRAM_TIERS ?? '').trim();
+  if (!raw) return { low: true, medium: true, high: true };
+  const parts = new Set(
+    raw
+      .split(',')
+      .map((p) => p.trim().toLowerCase().replace(/\s*risk$/, ''))
+      .filter(Boolean)
+  );
+  return { low: parts.has('low'), medium: parts.has('medium'), high: parts.has('high') };
+}
+
+function loadTelegramTiers(): Record<RiskTier, boolean> {
+  const defaults = parseTelegramTiersEnv();
+  try {
+    if (fs.existsSync(TELEGRAM_PREFS_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(TELEGRAM_PREFS_FILE, 'utf8')) as Partial<
+        Record<RiskTier, unknown>
+      >;
+      return {
+        low: typeof saved.low === 'boolean' ? saved.low : defaults.low,
+        medium: typeof saved.medium === 'boolean' ? saved.medium : defaults.medium,
+        high: typeof saved.high === 'boolean' ? saved.high : defaults.high,
+      };
+    }
+  } catch {
+    // Fall back to env defaults
+  }
+  return defaults;
+}
+
+let telegramTiers: Record<RiskTier, boolean> = loadTelegramTiers();
+
+function saveTelegramTiers(): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(TELEGRAM_PREFS_FILE, JSON.stringify(telegramTiers, null, 2), { mode: 0o600 });
+  } catch {
+    // Keep in memory if write fails
+  }
+}
+
+const telegramSentIds = new Set<string>();
+try {
+  if (fs.existsSync(TELEGRAM_SENT_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(TELEGRAM_SENT_FILE, 'utf8')) as unknown;
+    if (Array.isArray(saved)) {
+      for (const id of saved) if (typeof id === 'string') telegramSentIds.add(id);
+    }
+  }
+} catch {
+  // Start clean if unreadable
+}
+
+function rememberTelegramSentId(id: string): void {
+  telegramSentIds.add(id);
+  while (telegramSentIds.size > TELEGRAM_SENT_IDS_MAX) {
+    const first = telegramSentIds.values().next().value;
+    if (!first) break;
+    telegramSentIds.delete(first);
+  }
+  try {
+    ensureDataDir();
+    fs.writeFileSync(TELEGRAM_SENT_FILE, JSON.stringify(Array.from(telegramSentIds)), { mode: 0o600 });
+  } catch {
+    // Keep in memory if write fails
+  }
+}
+
+function escapeTelegramHtml(text: string): string {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+async function sendTelegramMessage(text: string): Promise<{ ok: boolean; message: string }> {
+  if (!TELEGRAM_CONFIGURED) {
+    return {
+      ok: false,
+      message: 'Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan.',
+    };
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: TELEGRAM_CHAT_ID,
+        text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (res.ok && data.ok) {
+      return { ok: true, message: 'Mesej Telegram berjaya dihantar.' };
+    }
+    // Never include the request URL (it contains the bot token) in logs or responses
+    const reason = typeof data.description === 'string' ? data.description.slice(0, 200) : `HTTP ${res.status}`;
+    console.warn(`[Telegram] Gagal menghantar mesej: ${reason}`);
+    return { ok: false, message: `Telegram menolak mesej: ${reason}` };
+  } catch {
+    console.warn('[Telegram] Ralat rangkaian semasa menghantar mesej.');
+    return { ok: false, message: 'Ralat rangkaian semasa menghubungi Telegram.' };
+  }
+}
+
+function buildTelegramSetupMessage(setup: TradeSetup): string {
+  const instrumentLabel = setup.instrument === 'XAU_USD' ? 'XAU/USD' : 'WTI';
+  const dirEmoji = setup.direction === 'BUY' ? '🟢' : '🔴';
+  const e = escapeTelegramHtml;
+  return [
+    `🔔 <b>Setup Baru · Bonker Live</b>`,
+    ``,
+    `<b>Instrumen:</b> ${e(instrumentLabel)}`,
+    `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)}`,
+    `<b>Tahap Risiko:</b> ${e(setup.tierLabel)}`,
+    `<b>Status:</b> ${e(setup.statusLabel)}`,
+    ``,
+    `<b>Zon Entry:</b> ${e(formatPrice(setup.zoneBottom, setup.instrument))} – ${e(formatPrice(setup.zoneTop, setup.instrument))}`,
+    `<b>SL:</b> ${e(formatPrice(setup.slPrice, setup.instrument))}`,
+    `<b>TP:</b> ${e(formatPrice(setup.tpPrice, setup.instrument))}`,
+    ``,
+    `<b>Rantaian:</b> ${e(setup.chainLabel)}`,
+  ].join('\n');
+}
+
+async function notifyTelegramSetup(setup: TradeSetup): Promise<void> {
+  if (!TELEGRAM_CONFIGURED) return;
+  if (!telegramTiers[setup.riskTier]) return;
+  if (telegramSentIds.has(setup.id)) return;
+  // Mark before sending so the same setup ID is never sent twice, even if a later scan overlaps
+  rememberTelegramSentId(setup.id);
+  await sendTelegramMessage(buildTelegramSetupMessage(setup));
+}
+
 async function runBackgroundSetupScan(): Promise<void> {
   const nowMs = Date.now();
   for (const instrument of ALLOWED_INSTRUMENTS) {
@@ -879,8 +1028,12 @@ async function runBackgroundSetupScan(): Promise<void> {
       if (!scannerInitialized) {
         // Seed currently active setup IDs on first boot so we don't spam stale setups
         rememberSentId(setup.id);
+        if (TELEGRAM_CONFIGURED && !telegramSentIds.has(setup.id)) rememberTelegramSentId(setup.id);
         continue;
       }
+
+      // Telegram alert (independent dedupe so Telegram still works if Web Push already recorded the ID)
+      await notifyTelegramSetup(setup);
 
       if (sentSetupIds.has(setup.id)) continue;
       rememberSentId(setup.id);
@@ -977,6 +1130,46 @@ app.post('/api/push/test', async (req: Request, res: Response) => {
     total: result.total,
     mode: result.sent > 0 ? 'web-push' : 'no-subscriber',
   });
+});
+
+
+// Telegram API endpoints (never expose token or chat id)
+app.get('/api/telegram/status', (_req: Request, res: Response) => {
+  res.json({
+    configured: TELEGRAM_CONFIGURED,
+    hasToken: Boolean(TELEGRAM_BOT_TOKEN),
+    hasChatId: Boolean(TELEGRAM_CHAT_ID),
+    tiers: { ...telegramTiers },
+  });
+});
+
+app.post('/api/telegram/test', async (_req: Request, res: Response) => {
+  if (!TELEGRAM_CONFIGURED) {
+    res.json({
+      ok: false,
+      message: 'Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan.',
+    });
+    return;
+  }
+  const result = await sendTelegramMessage(escapeTelegramHtml(TELEGRAM_TEST_TEXT));
+  res.json({
+    ok: result.ok,
+    message: result.ok ? TELEGRAM_TEST_TEXT : result.message,
+  });
+});
+
+app.post('/api/telegram/preferences', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const src = (body.tiers && typeof body.tiers === 'object' ? body.tiers : body) as Partial<
+    Record<RiskTier, unknown>
+  >;
+  const next = { ...telegramTiers };
+  for (const tier of ['low', 'medium', 'high'] as RiskTier[]) {
+    if (typeof src[tier] === 'boolean') next[tier] = src[tier] as boolean;
+  }
+  telegramTiers = next;
+  saveTelegramTiers();
+  res.json({ ok: true, tiers: { ...telegramTiers } });
 });
 
 app.get('/api/market/status', (_req: Request, res: Response) => {
