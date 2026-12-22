@@ -4,8 +4,10 @@ import { createSeedHistory } from '../data/seedHistory';
 import {
   analyzeTimeframe,
   calculateLotRisk,
+  collectResolvedHistoryFromCandles,
   computeMA1,
   computeWinrate,
+  computeZoneAndLevels,
   detectPivots,
   evaluateSetupOutcome,
   getH1DirectionSegments,
@@ -202,7 +204,13 @@ test('scanVariantBSetups enforces strict post-anchor timing and non-overlapping 
   assert.ok(scanA.setups.medium, 'Medium should emit direct M5 BO before M5 VR');
   assert.equal(scanA.setups.medium.direction, 'BUY');
   assert.ok(scanA.setups.medium.zoneSizePips >= 20, 'Zone must extend to min 20 pips');
-  assert.equal(scanA.setups.medium.tpPrice, scanA.setups.medium.entryEdgePrice + 7.0);
+  assert.equal(
+    Math.round((scanA.setups.medium.tpPrice - scanA.setups.medium.entryPrice) * 100) / 100,
+    Math.round((scanA.setups.medium.entryPrice - scanA.setups.medium.slPrice) * 100) / 100,
+    'Medium Risk TP must be exact RR 1:1 from entryPrice'
+  );
+  assert.equal(scanA.setups.medium.tpPips, scanA.setups.medium.slPips);
+  assert.equal(scanA.setups.medium.riskReward, '1 : 1');
 
   // Case B: Add M5 VR (opposite SELL BO) then M5 CF (same-dir BUY BO) -> Medium YIELDS (null), Low activates!
   const afterDirect = m5DirectClose;
@@ -225,7 +233,7 @@ test('scanVariantBSetups enforces strict post-anchor timing and non-overlapping 
   assert.equal(scanExpired.setups.low, null);
 });
 
-test('scanVariantBSetups computes High Risk M1 confirmation with 10p min zone, +15p SL, 40p TP', () => {
+test('scanVariantBSetups computes High Risk M1 confirmation with 10p min zone, +15p SL, exact RR 1:1 TP', () => {
   const base = Date.UTC(2026, 11, 21, 8, 0, 0);
   const byTf = emptyByTf();
 
@@ -247,10 +255,12 @@ test('scanVariantBSetups computes High Risk M1 confirmation with 10p min zone, +
   assert.equal(scan.setups.high.direction, 'SELL');
   assert.ok(scan.setups.high.zoneSizePips >= 10, 'High Risk min zone must extend to >= 10 pips');
   assert.equal(
-    Math.round((scan.setups.high.entryEdgePrice - scan.setups.high.tpPrice) * 100) / 100,
-    4.0,
-    'High Risk TP must be 40 pips (4.00) from entry edge closest to SL'
+    Math.round((scan.setups.high.entryPrice - scan.setups.high.tpPrice) * 100) / 100,
+    Math.round((scan.setups.high.slPrice - scan.setups.high.entryPrice) * 100) / 100,
+    'High Risk TP must be exact RR 1:1 from entryPrice'
   );
+  assert.equal(scan.setups.high.tpPips, scan.setups.high.slPips);
+  assert.equal(scan.setups.high.riskReward, '1 : 1');
   assert.ok(scan.setups.high.slPrice >= scan.setups.high.zoneTop + 1.5 - 1e-6);
 });
 
@@ -433,4 +443,239 @@ test('scanVariantBSetups High Risk tracks LATEST M5 BO and LATEST M1 VR after H1
   assert.equal(scan.tiers.high.steps[1].time, m5SecondTime, 'High Risk must anchor to latest M5 BO');
   assert.equal(scan.tiers.high.steps[2].time, m1Vr2Time, 'High Risk must track latest M1 VR');
   assert.ok(scan.setups.high, 'High Risk should emit active M1 CF setup');
+});
+
+test('RR 1:1 holds for BUY and SELL across Low, Medium, and High tiers on both Gold and WTI', () => {
+  const instruments = ['XAU_USD', 'WTICO_USD'] as const;
+  const tiers = ['low', 'medium', 'high'] as const;
+
+  for (const instrument of instruments) {
+    const isGold = instrument === 'XAU_USD';
+    const baseBuy = isGold ? 3600 : 80;
+    const step = isGold ? 1.0 : 0.1;
+
+    const buyBo = {
+      time: Date.UTC(2026, 11, 22, 8, 0, 0),
+      closeTime: Date.UTC(2026, 11, 22, 8, 5, 0),
+      direction: 'BUY' as const,
+      closePrice: baseBuy + step * 3.5,
+      brokenPivot: {
+        index: 1,
+        time: Date.UTC(2026, 11, 22, 7, 30, 0),
+        type: 'R' as const,
+        price: baseBuy + step * 2.0,
+        tipWickPrice: baseBuy + step * 2.2,
+      },
+      oppositePivot: {
+        index: 3,
+        time: Date.UTC(2026, 11, 22, 7, 45, 0),
+        type: 'S' as const,
+        price: baseBuy + step * 0.5,
+        tipWickPrice: baseBuy + step * 0.2,
+      },
+      brokenPivotWick: baseBuy + step * 2.2,
+      oppositePivotWick: baseBuy + step * 0.2,
+      index: 5,
+    };
+
+    const sellBo = {
+      time: Date.UTC(2026, 11, 22, 9, 0, 0),
+      closeTime: Date.UTC(2026, 11, 22, 9, 5, 0),
+      direction: 'SELL' as const,
+      closePrice: baseBuy - step * 3.5,
+      brokenPivot: {
+        index: 1,
+        time: Date.UTC(2026, 11, 22, 8, 30, 0),
+        type: 'S' as const,
+        price: baseBuy - step * 2.0,
+        tipWickPrice: baseBuy - step * 2.2,
+      },
+      oppositePivot: {
+        index: 3,
+        time: Date.UTC(2026, 11, 22, 8, 45, 0),
+        type: 'R' as const,
+        price: baseBuy - step * 0.5,
+        tipWickPrice: baseBuy - step * 0.2,
+      },
+      brokenPivotWick: baseBuy - step * 2.2,
+      oppositePivotWick: baseBuy - step * 0.2,
+      index: 5,
+    };
+
+    for (const tier of tiers) {
+      for (const [dir, bo] of [
+        ['BUY', buyBo],
+        ['SELL', sellBo],
+      ] as const) {
+        const levels = computeZoneAndLevels(bo, dir, tier, instrument);
+        assert.ok(levels, `${instrument} ${tier} ${dir} levels must exist`);
+        const riskDist = Math.round(Math.abs(levels.entryPrice - levels.slPrice) * 100) / 100;
+        const rewardDist = Math.round(Math.abs(levels.tpPrice - levels.entryPrice) * 100) / 100;
+        assert.equal(rewardDist, riskDist, `${instrument} ${tier} ${dir} |TP-entry| must equal |entry-SL|`);
+        assert.equal(levels.tpPips, levels.slPips, `${instrument} ${tier} ${dir} tpPips must equal slPips`);
+        assert.equal(levels.rrRatio, 1, `${instrument} ${tier} ${dir} rrRatio must be 1`);
+        assert.equal(levels.riskReward, '1 : 1', `${instrument} ${tier} ${dir} riskReward must display 1 : 1`);
+        assert.equal(
+          calculateLotRisk(levels.tpPips, 0.01, instrument),
+          calculateLotRisk(levels.slPips, 0.01, instrument),
+          `${instrument} ${tier} ${dir} USD reward must equal USD risk`
+        );
+      }
+    }
+  }
+});
+
+test('High Risk straight-to-TP (no pullback) counts as Win in Daily & Monthly winrate for Gold and WTI', () => {
+  for (const instrument of ['XAU_USD', 'WTICO_USD'] as const) {
+    const isGold = instrument === 'XAU_USD';
+    const base = Date.UTC(2026, 11, 22, 4, 0, 0); // 12:00 MYT Dec 22, 2026
+    const byTf = emptyByTf();
+
+    if (isGold) {
+      byTf.H1 = buildSellBoCandles('H1', base, 3630, 3626, 3629, 3624, 0.1);
+      const h1Close = byTf.H1[byTf.H1.length - 1].time + TF_TO_MS.H1;
+      byTf.M5 = buildSellBoCandles('M5', h1Close, 3624, 3622, 3623.5, 3621, 0.1);
+      const m5Close = byTf.M5[byTf.M5.length - 1].time + TF_TO_MS.M5;
+      const m1Vr = buildBuyBoCandles('M1', m5Close, 3621, 3622, 3621.2, 3623.0, 0.05);
+      const afterVr = m1Vr[m1Vr.length - 1].time + TF_TO_MS.M1;
+      const m1Cf = buildSellBoCandles('M1', afterVr, 3623.0, 3622.3, 3622.9, 3620.8, 0.05);
+      const m1CfClose = m1Cf[m1Cf.length - 1].time + TF_TO_MS.M1;
+
+      // Scan right after M1 CF closes -> active High Risk SELL setup (enteredZone === false)
+      byTf.M1 = [...m1Vr, ...m1Cf];
+      const scanBefore = scanVariantBSetups(byTf, instrument, m1CfClose + 10_000);
+      assert.ok(scanBefore.setups.high, 'Gold High Risk setup should be active before TP');
+      assert.equal(scanBefore.setups.high.enteredZone, false);
+
+      // Next M1 candle drops STRAIGHT to TP WITHOUT pulling back into the zone!
+      const straightTpCandle: Candle = {
+        time: m1CfClose,
+        open: 3620.8,
+        high: 3621.0, // strictly below zoneBottom (~3622.3), never entered zone!
+        low: scanBefore.setups.high.tpPrice - 0.5,
+        close: scanBefore.setups.high.tpPrice - 0.2,
+        volume: 80,
+        complete: true,
+      };
+      byTf.M1 = [...byTf.M1, straightTpCandle];
+
+      // 1) reconcileTrackedSetups must record TP win even though enteredZone was false
+      const resolvedIds = new Set<string>();
+      const rec = reconcileTrackedSetups(
+        { high: scanBefore.setups.high },
+        { low: null, medium: null, high: null },
+        { M1: straightTpCandle },
+        m1CfClose + TF_TO_MS.M1,
+        resolvedIds,
+        true,
+        byTf
+      );
+      assert.equal(rec.resolved.length, 1, 'Gold High Risk straight-to-TP must resolve via reconcileTrackedSetups');
+      assert.equal(rec.resolved[0].outcome, 'TP');
+      assert.equal(rec.resolved[0].pips, scanBefore.setups.high.tpPips);
+
+      // 2) collectResolvedHistoryFromCandles + computeWinrate must include it in Daily & Monthly winrate
+      const hist = collectResolvedHistoryFromCandles(byTf, instrument, m1CfClose + 2 * TF_TO_MS.M1);
+      const highWins = hist.filter((h) => h.riskTier === 'high' && h.outcome === 'TP');
+      assert.equal(highWins.length, 1, 'Gold High Risk straight-to-TP must appear in candle history');
+
+      const stats = computeWinrate(hist, m1CfClose + 2 * TF_TO_MS.M1);
+      assert.equal(stats.daily.byTier.high.wins, 1);
+      assert.equal(stats.daily.byTier.high.winrate, 100);
+      assert.equal(stats.daily.goldWinrate, 100);
+      assert.equal(stats.monthly.byTier.high.wins, 1);
+      assert.equal(stats.monthly.byTier.high.winrate, 100);
+      assert.equal(stats.monthly.goldWinrate, 100);
+    } else {
+      // WTI BUY High Risk running straight to TP without pullback
+      byTf.H1 = buildBuyBoCandles('H1', base, 80.0, 80.4, 80.1, 80.6, 0.01);
+      const h1Close = byTf.H1[byTf.H1.length - 1].time + TF_TO_MS.H1;
+      byTf.M5 = buildBuyBoCandles('M5', h1Close, 80.6, 80.8, 80.65, 80.95, 0.01);
+      const m5Close = byTf.M5[byTf.M5.length - 1].time + TF_TO_MS.M5;
+      const m1Vr = buildSellBoCandles('M1', m5Close, 80.95, 80.85, 80.93, 80.75, 0.005);
+      const afterVr = m1Vr[m1Vr.length - 1].time + TF_TO_MS.M1;
+      const m1Cf = buildBuyBoCandles('M1', afterVr, 80.75, 80.83, 80.77, 80.98, 0.005);
+      const m1CfClose = m1Cf[m1Cf.length - 1].time + TF_TO_MS.M1;
+
+      byTf.M1 = [...m1Vr, ...m1Cf];
+      const scanBefore = scanVariantBSetups(byTf, instrument, m1CfClose + 10_000);
+      assert.ok(scanBefore.setups.high, 'WTI High Risk setup should be active before TP');
+      assert.equal(scanBefore.setups.high.enteredZone, false);
+      assert.equal(scanBefore.setups.high.riskReward, '1 : 1');
+
+      // Next M1 candle rallies STRAIGHT to TP WITHOUT pulling back into the zone!
+      const straightTpCandle: Candle = {
+        time: m1CfClose,
+        open: 80.98,
+        low: 80.96, // strictly above zoneTop (~80.83), never entered zone!
+        high: scanBefore.setups.high.tpPrice + 0.05,
+        close: scanBefore.setups.high.tpPrice + 0.03,
+        volume: 80,
+        complete: true,
+      };
+      byTf.M1 = [...byTf.M1, straightTpCandle];
+
+      const hist = collectResolvedHistoryFromCandles(byTf, instrument, m1CfClose + 2 * TF_TO_MS.M1);
+      const highWins = hist.filter((h) => h.riskTier === 'high' && h.outcome === 'TP');
+      assert.equal(highWins.length, 1, 'WTI High Risk straight-to-TP must appear in candle history');
+
+      const stats = computeWinrate(hist, m1CfClose + 2 * TF_TO_MS.M1);
+      assert.equal(stats.daily.byTier.high.wins, 1);
+      assert.equal(stats.daily.byTier.high.winrate, 100);
+      assert.equal(stats.daily.wtiWinrate, 100);
+      assert.equal(stats.monthly.byTier.high.wins, 1);
+      assert.equal(stats.monthly.byTier.high.winrate, 100);
+      assert.equal(stats.monthly.wtiWinrate, 100);
+    }
+  }
+});
+
+test('High Risk hitting SL before TP counts as Loss (SL) in chronological candle order', () => {
+  const base = Date.UTC(2026, 11, 22, 4, 0, 0);
+  const byTf = emptyByTf();
+
+  byTf.H1 = buildSellBoCandles('H1', base, 3630, 3626, 3629, 3624, 0.1);
+  const h1Close = byTf.H1[byTf.H1.length - 1].time + TF_TO_MS.H1;
+  byTf.M5 = buildSellBoCandles('M5', h1Close, 3624, 3622, 3623.5, 3621, 0.1);
+  const m5Close = byTf.M5[byTf.M5.length - 1].time + TF_TO_MS.M5;
+  const m1Vr = buildBuyBoCandles('M1', m5Close, 3621, 3622, 3621.2, 3623.0, 0.05);
+  const afterVr = m1Vr[m1Vr.length - 1].time + TF_TO_MS.M1;
+  const m1Cf = buildSellBoCandles('M1', afterVr, 3623.0, 3622.3, 3622.9, 3620.8, 0.05);
+  const m1CfClose = m1Cf[m1Cf.length - 1].time + TF_TO_MS.M1;
+
+  byTf.M1 = [...m1Vr, ...m1Cf];
+  const scanBefore = scanVariantBSetups(byTf, 'XAU_USD', m1CfClose + 10_000);
+  assert.ok(scanBefore.setups.high);
+
+  // Candle 1 hits SL first; Candle 2 later drops to TP -> MUST count as SL (Loss)!
+  const slFirstCandle: Candle = {
+    time: m1CfClose,
+    open: 3620.8,
+    high: scanBefore.setups.high.slPrice + 0.5,
+    low: 3620.5,
+    close: scanBefore.setups.high.slPrice + 0.2,
+    volume: 90,
+    complete: true,
+  };
+  const laterTpCandle: Candle = {
+    time: m1CfClose + TF_TO_MS.M1,
+    open: scanBefore.setups.high.slPrice,
+    high: scanBefore.setups.high.slPrice,
+    low: scanBefore.setups.high.tpPrice - 0.5,
+    close: scanBefore.setups.high.tpPrice - 0.2,
+    volume: 90,
+    complete: true,
+  };
+  byTf.M1 = [...byTf.M1, slFirstCandle, laterTpCandle];
+
+  const hist = collectResolvedHistoryFromCandles(byTf, 'XAU_USD', m1CfClose + 3 * TF_TO_MS.M1);
+  assert.equal(hist.length, 1);
+  assert.equal(hist[0].outcome, 'SL', 'SL hit before TP must record SL loss');
+  assert.equal(hist[0].pips, -scanBefore.setups.high.slPips);
+
+  const stats = computeWinrate(hist, m1CfClose + 3 * TF_TO_MS.M1);
+  assert.equal(stats.daily.byTier.high.losses, 1);
+  assert.equal(stats.daily.byTier.high.wins, 0);
+  assert.equal(stats.monthly.byTier.high.losses, 1);
+  assert.equal(stats.monthly.byTier.high.wins, 0);
 });

@@ -118,7 +118,7 @@ export const TIER_RULES: Record<
     cfTypeLabel: string;
     minZonePips: number;
     slBufferPips: number;
-    tpPips: number;
+    rrRatio: number;
   }
 > = {
   low: {
@@ -127,7 +127,7 @@ export const TIER_RULES: Record<
     cfTypeLabel: '2-TF M15 → M5 VR → M5 CF',
     minZonePips: 20,
     slBufferPips: 30,
-    tpPips: 70,
+    rrRatio: 1,
   },
   medium: {
     tierLabel: 'Medium Risk',
@@ -135,7 +135,7 @@ export const TIER_RULES: Record<
     cfTypeLabel: 'H1 → M15 → M5 BO (Pra-VR)',
     minZonePips: 20,
     slBufferPips: 30,
-    tpPips: 70,
+    rrRatio: 1,
   },
   high: {
     tierLabel: 'High Risk',
@@ -143,7 +143,7 @@ export const TIER_RULES: Record<
     cfTypeLabel: 'H1 → M5 → M1 VR → M1 CF',
     minZonePips: 10,
     slBufferPips: 15,
-    tpPips: 40,
+    rrRatio: 1,
   },
 };
 
@@ -512,6 +512,109 @@ function isStrictlyAfterAnchor(bo: BreakoutEvent, anchorCloseTime: number): bool
   return bo.time >= anchorCloseTime && bo.brokenPivot.time >= anchorCloseTime;
 }
 
+interface ComputedSetupLevels {
+  zoneTop: number;
+  zoneBottom: number;
+  rawZonePips: number;
+  zoneSizePips: number;
+  entryPrice: number;
+  entryEdgePrice: number;
+  slPrice: number;
+  tpPrice: number;
+  slPips: number;
+  tpPips: number;
+  rrRatio: number;
+  riskReward: string;
+}
+
+/**
+ * Computes exact zone boundaries, SL, and RR 1:1 TP for any tier and instrument (Gold / WTI).
+ * Reference entry price = near edge of the zone (first touch entering the zone), so:
+ *   |tpPrice - entryPrice| === |entryPrice - slPrice|  (exact Risk:Reward 1 : 1)
+ */
+export function computeZoneAndLevels(
+  entryBo: BreakoutEvent,
+  direction: 'BUY' | 'SELL',
+  tier: RiskTier,
+  instrument: InstrumentId
+): ComputedSetupLevels | null {
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  const rule = TIER_RULES[tier];
+
+  // 1. Raw zone from broken swing-tip close to latest opposite swing-tip close
+  const brokenClose = entryBo.brokenPivot.price;
+  const oppClose = entryBo.oppositePivot.price;
+  let zoneTop = roundPrice(Math.max(brokenClose, oppClose), instrument);
+  let zoneBottom = roundPrice(Math.min(brokenClose, oppClose), instrument);
+  const rawZonePips = toPips(zoneTop - zoneBottom, instrument);
+
+  // 2. Extend far edge if raw zone < minZonePips (20p Low/Med, 10p High)
+  const minZoneDist = rule.minZonePips * cfg.pipSize;
+  if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
+    if (direction === 'SELL') {
+      zoneTop = roundPrice(Math.max(zoneTop, entryBo.oppositePivotWick), instrument);
+      if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
+        zoneTop = roundPrice(zoneBottom + minZoneDist, instrument);
+      }
+    } else {
+      zoneBottom = roundPrice(Math.min(zoneBottom, entryBo.oppositePivotWick), instrument);
+      if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
+        zoneBottom = roundPrice(zoneTop - minZoneDist, instrument);
+      }
+    }
+  }
+
+  const zoneSizePips = toPips(zoneTop - zoneBottom, instrument);
+
+  // 3. SL: buffer beyond max(oppWick, zoneTop) for SELL or min(oppWick, zoneBottom) for BUY
+  const slBuffer = rule.slBufferPips * cfg.pipSize;
+  const slPrice =
+    direction === 'SELL'
+      ? roundPrice(Math.max(entryBo.oppositePivotWick, zoneTop) + slBuffer, instrument)
+      : roundPrice(Math.min(entryBo.oppositePivotWick, zoneBottom) - slBuffer, instrument);
+
+  // 4. Reference entry price = near edge; TP = exact RR 1:1 from entryPrice
+  const entryPrice = direction === 'SELL' ? zoneBottom : zoneTop;
+  const entryEdgePrice = direction === 'SELL' ? zoneTop : zoneBottom;
+  const riskDist = Math.abs(slPrice - entryPrice);
+  if (riskDist <= 1e-9) {
+    return null;
+  }
+
+  const tpDist = riskDist * rule.rrRatio;
+  const tpPrice =
+    direction === 'SELL'
+      ? roundPrice(entryPrice - tpDist, instrument)
+      : roundPrice(entryPrice + tpDist, instrument);
+
+  if (direction === 'SELL' && tpPrice >= zoneBottom - 1e-9) {
+    return null;
+  }
+  if (direction === 'BUY' && tpPrice <= zoneTop + 1e-9) {
+    return null;
+  }
+
+  const slPips = toPips(slPrice - entryPrice, instrument);
+  const tpPips = toPips(tpPrice - entryPrice, instrument);
+  const rrRatio = slPips > 0 ? Math.round((tpPips / slPips) * 100) / 100 : 0;
+  const riskReward = rrRatio === 1 ? '1 : 1' : `1 : ${rrRatio.toFixed(1)}`;
+
+  return {
+    zoneTop,
+    zoneBottom,
+    rawZonePips,
+    zoneSizePips,
+    entryPrice,
+    entryEdgePrice,
+    slPrice,
+    tpPrice,
+    slPips,
+    tpPips,
+    rrRatio,
+    riskReward,
+  };
+}
+
 function buildValidatedSetup(params: {
   instrument: InstrumentId;
   tier: RiskTier;
@@ -553,59 +656,23 @@ function buildValidatedSetup(params: {
 
   const cfg = INSTRUMENT_CONFIG[instrument];
   const rule = TIER_RULES[tier];
-
-  // 1. Raw zone from broken swing-tip close to latest opposite swing-tip close
-  const brokenClose = entryBo.brokenPivot.price;
-  const oppClose = entryBo.oppositePivot.price;
-  let zoneTop = roundPrice(Math.max(brokenClose, oppClose), instrument);
-  let zoneBottom = roundPrice(Math.min(brokenClose, oppClose), instrument);
-  const rawZonePips = toPips(zoneTop - zoneBottom, instrument);
-
-  // 2. Extend far edge if raw zone < minZonePips (20p Low/Med, 10p High)
-  const minZoneDist = rule.minZonePips * cfg.pipSize;
-  if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
-    if (direction === 'SELL') {
-      zoneTop = roundPrice(Math.max(zoneTop, entryBo.oppositePivotWick), instrument);
-      if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
-        zoneTop = roundPrice(zoneBottom + minZoneDist, instrument);
-      }
-    } else {
-      zoneBottom = roundPrice(Math.min(zoneBottom, entryBo.oppositePivotWick), instrument);
-      if (zoneTop - zoneBottom < minZoneDist - 1e-9) {
-        zoneBottom = roundPrice(zoneTop - minZoneDist, instrument);
-      }
-    }
-  }
-
-  const zoneSizePips = toPips(zoneTop - zoneBottom, instrument);
-
-  // 3. SL: buffer beyond max(oppWick, zoneTop) for SELL or min(oppWick, zoneBottom) for BUY
-  const slBuffer = rule.slBufferPips * cfg.pipSize;
-  const slPrice =
-    direction === 'SELL'
-      ? roundPrice(Math.max(entryBo.oppositePivotWick, zoneTop) + slBuffer, instrument)
-      : roundPrice(Math.min(entryBo.oppositePivotWick, zoneBottom) - slBuffer, instrument);
-
-  // 4. TP: fixed pips from the furthest entry edge closest to SL; SKIP if TP lands inside zone
-  const entryEdgePrice = direction === 'SELL' ? zoneTop : zoneBottom;
-  const tpDist = rule.tpPips * cfg.pipSize;
-  const tpPrice =
-    direction === 'SELL'
-      ? roundPrice(entryEdgePrice - tpDist, instrument)
-      : roundPrice(entryEdgePrice + tpDist, instrument);
-
-  if (direction === 'SELL' && tpPrice >= zoneBottom - 1e-9) {
+  const levels = computeZoneAndLevels(entryBo, direction, tier, instrument);
+  if (!levels) {
     return { setup: null, invalidReason: undefined };
   }
-  if (direction === 'BUY' && tpPrice <= zoneTop + 1e-9) {
-    return { setup: null, invalidReason: undefined };
-  }
-
-  // Pullback entry price shown = near edge (first touch entering the zone)
-  const entryPrice = direction === 'SELL' ? zoneBottom : zoneTop;
-  const slPips = toPips(slPrice - entryPrice, instrument);
-  const tpPips = toPips(tpPrice - entryPrice, instrument);
-  const rrRatio = slPips > 0 ? Math.round((tpPips / slPips) * 10) / 10 : 0;
+  const {
+    zoneTop,
+    zoneBottom,
+    rawZonePips,
+    zoneSizePips,
+    entryPrice,
+    entryEdgePrice,
+    slPrice,
+    tpPrice,
+    slPips,
+    tpPips,
+    riskReward,
+  } = levels;
 
   // 5. Check opposite H1 BO after entry BO (chain_broken)
   const oppDir: 'BUY' | 'SELL' = direction === 'BUY' ? 'SELL' : 'BUY';
@@ -642,12 +709,13 @@ function buildValidatedSetup(params: {
       }
     }
 
-    // If already entered zone and candle hit TP -> setup already completed
-    if (enteredZone) {
-      if (direction === 'SELL' && c.low <= tpPrice) {
-        return { setup: null, invalidReason: 'tp_hit' };
+    // If already entered zone OR High Risk (straight-to-TP allowed), check SL then TP chronologically
+    if (enteredZone || tier === 'high') {
+      const outcome = evaluateSetupOutcome({ direction, tpPrice, slPrice }, c);
+      if (outcome === 'SL') {
+        return { setup: null, invalidReason: 'sl_broken' };
       }
-      if (direction === 'BUY' && c.high >= tpPrice) {
+      if (outcome === 'TP') {
         return { setup: null, invalidReason: 'tp_hit' };
       }
     }
@@ -685,7 +753,7 @@ function buildValidatedSetup(params: {
     slPrice,
     tpPips,
     slPips,
-    riskReward: `1 : ${rrRatio.toFixed(1)}`,
+    riskReward,
     hasVr,
     vrTf,
     vrNote,
@@ -709,9 +777,9 @@ function buildValidatedSetup(params: {
 /**
  * Exact Teknik Bonker MTF Variant B Scanner.
  * Returns 3 genuinely distinct, non-overlapping risk tiers:
- * - LOW RISK:    H1 flip -> M15 BO searah -> MANDATORY M5 VR -> M5 CF (20p min / +30p SL / 70p TP)
- * - MEDIUM RISK: H1 flip -> M15 BO searah -> M5 BO searah BEFORE M5 VR (yields once M5 VR forms!)
- * - HIGH RISK:   H1 flip -> M5 BO searah -> M1 VR -> M1 CF (10p min / +15p SL / 40p TP)
+ * - LOW RISK:    H1 flip -> M15 BO searah -> MANDATORY M5 VR -> M5 CF (20p min / +30p SL / TP RR 1:1)
+ * - MEDIUM RISK: H1 flip -> M15 BO searah -> M5 BO searah BEFORE M5 VR (yields once M5 VR forms! / TP RR 1:1)
+ * - HIGH RISK:   H1 flip -> M5 BO searah -> M1 VR -> M1 CF (10p min / +15p SL / TP RR 1:1)
  *
  * NO fake fallback zones: returns `null` when no valid active setup exists.
  */
@@ -882,7 +950,7 @@ export function scanVariantBSetups(
         vrTf: 'M5',
         vrNote: `M5 VR (${oppDir}) disahkan pada ${formatTimeShort(m5Vr.time)} MYT.`,
         cfNote: `M5 CF (${dir}) disahkan pada ${formatTimeShort(cfBo.time)} MYT.`,
-        sopSummary: `SOP Varian B: H1 flip ${dir} → M15 BO → M5 VR → M5 CF. Zon min 20p, SL +30p, TP 70p.`,
+        sopSummary: `SOP Varian B: H1 flip ${dir} → M15 BO → M5 VR → M5 CF. Zon min 20p, SL +30p, TP RR 1:1.`,
         chainLabel,
       });
       if (built.setup) {
@@ -995,7 +1063,7 @@ export function scanVariantBSetups(
           vrTf: null,
           vrNote: 'Entry terus sebelum M5 VR terbentuk (akan diserahkan ke Low Risk jika VR muncul).',
           cfNote: `M5 BO ${dir} terus disahkan pada ${formatTimeShort(m5Bo.time)} MYT.`,
-          sopSummary: `Medium Risk: H1 flip ${dir} → M15 BO → M5 BO terus (pra-VR). Zon min 20p, SL +30p, TP 70p.`,
+          sopSummary: `Medium Risk: H1 flip ${dir} → M15 BO → M5 BO terus (pra-VR). Zon min 20p, SL +30p, TP RR 1:1.`,
           chainLabel,
         });
         if (built.setup) {
@@ -1119,7 +1187,7 @@ export function scanVariantBSetups(
         vrTf: 'M1',
         vrNote: `M1 VR (${oppDir}) disahkan pada ${formatTimeShort(m1Vr.time)} MYT.`,
         cfNote: `M1 CF (${dir}) disahkan pada ${formatTimeShort(m1Cf.time)} MYT.`,
-        sopSummary: `High Risk (Entry Awal M1): H1 flip ${dir} → M5 BO → M1 VR → M1 CF. Zon min 10p, SL +15p, TP 40p.`,
+        sopSummary: `High Risk (Entry Awal M1): H1 flip ${dir} → M5 BO → M1 VR → M1 CF. Zon min 10p, SL +15p, TP RR 1:1.`,
         chainLabel,
       });
       if (built.setup) {
@@ -1200,9 +1268,65 @@ export interface TrackedReconcileResult {
 }
 
 /**
+ * Evaluates a setup chronologically across trigger-TF candles from entryBoCloseTime.
+ * - Low & Medium Risk require a pullback touch into the zone before counting TP/SL.
+ * - High Risk counts straight-to-TP runs (without needing a pullback) as TP, while still
+ *   checking SL before TP on every candle in strict chronological order.
+ */
+export function evaluateSetupCandlesOutcome(
+  setup: Pick<
+    TradeSetup,
+    | 'direction'
+    | 'riskTier'
+    | 'zoneTop'
+    | 'zoneBottom'
+    | 'tpPrice'
+    | 'slPrice'
+    | 'entryBoCloseTime'
+    | 'enteredZone'
+    | 'triggerTf'
+  >,
+  candles: readonly Candle[],
+  options?: { maxTimeMs?: number; expiresAtMs?: number }
+): { outcome: TradeOutcome; closedAt: number; straightToTp: boolean } | null {
+  let entered = setup.enteredZone;
+  const tfMs = TF_TO_MS[setup.triggerTf];
+  const maxTimeMs = options?.maxTimeMs ?? Number.POSITIVE_INFINITY;
+  const expiresAtMs = options?.expiresAtMs ?? Number.POSITIVE_INFINITY;
+
+  for (const c of candles) {
+    if (c.time < setup.entryBoCloseTime) continue;
+    if (c.time >= maxTimeMs) break;
+    if (!entered && c.time > expiresAtMs) break;
+
+    if (!entered) {
+      if (setup.direction === 'SELL' && c.high >= setup.zoneBottom) {
+        entered = true;
+      } else if (setup.direction === 'BUY' && c.low <= setup.zoneTop) {
+        entered = true;
+      }
+    }
+
+    if (entered || setup.riskTier === 'high') {
+      const outcome = evaluateSetupOutcome(setup, c);
+      if (outcome) {
+        return {
+          outcome,
+          closedAt: c.complete ? c.time + tfMs : c.time,
+          straightToTp: outcome === 'TP' && !entered,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Independent per-tier lifecycle tracker.
  * - Each tier tracks its own unique setup ID independently (1 SL never logs 3 fake losses).
- * - Only records a TP/SL HistoryEntry when a setup that ACTUALLY entered the zone hits TP or SL.
+ * - Low & Medium Risk record TP/SL when a setup that entered the zone hits TP or SL.
+ * - High Risk ALSO records straight-to-TP wins (without pullback) in daily & monthly winrate,
+ *   while still prioritizing SL if SL is hit before TP.
  * - Completed/expired/broken setups are immediately cleared so stale zones never stay active.
  */
 export function reconcileTrackedSetups(
@@ -1211,7 +1335,8 @@ export function reconcileTrackedSetups(
   latestCandleByTf: Partial<Record<Timeframe, Pick<Candle, 'high' | 'low' | 'close' | 'complete'> | null>>,
   nowMs: number = Date.now(),
   resolvedIds: Set<string> = new Set(),
-  emitNewAlerts: boolean = true
+  emitNewAlerts: boolean = true,
+  candlesByTf?: Partial<Record<Timeframe, readonly Candle[]>>
 ): TrackedReconcileResult {
   const tiers: RiskTier[] = ['low', 'medium', 'high'];
   const nextTracked: Partial<Record<RiskTier, TradeSetup>> = {};
@@ -1223,8 +1348,27 @@ export function reconcileTrackedSetups(
     const cand = candidates[tier];
 
     if (prev && !resolvedIds.has(prev.id)) {
-      const candle = latestCandleByTf[prev.triggerTf] ?? latestCandleByTf.M5 ?? null;
-      const outcome = candle && prev.enteredZone ? evaluateSetupOutcome(prev, candle) : null;
+      const tfCandles = candlesByTf?.[prev.triggerTf];
+      let outcome: TradeOutcome | null = null;
+      let closedAt = nowMs;
+      let straightToTp = false;
+
+      if (tfCandles && tfCandles.length > 0) {
+        const evalRes = evaluateSetupCandlesOutcome(prev, tfCandles, {
+          expiresAtMs: prev.expiresAt,
+        });
+        if (evalRes) {
+          outcome = evalRes.outcome;
+          closedAt = Math.min(nowMs, evalRes.closedAt);
+          straightToTp = evalRes.straightToTp;
+        }
+      } else {
+        const candle = latestCandleByTf[prev.triggerTf] ?? latestCandleByTf.M5 ?? null;
+        if (candle && (prev.enteredZone || prev.riskTier === 'high')) {
+          outcome = evaluateSetupOutcome(prev, candle);
+          straightToTp = outcome === 'TP' && !prev.enteredZone;
+        }
+      }
 
       if (outcome) {
         resolvedIds.add(prev.id);
@@ -1245,8 +1389,10 @@ export function reconcileTrackedSetups(
           outcome,
           pips,
           openedAt: prev.createdAt,
-          closedAt: nowMs,
-          note: `${prev.tierLabel} · ${prev.chainLabel}`,
+          closedAt,
+          note: straightToTp
+            ? `${prev.tierLabel} · Terus ke TP · ${prev.chainLabel}`
+            : `${prev.tierLabel} · ${prev.chainLabel}`,
         });
       }
     }
@@ -1344,6 +1490,246 @@ function summarizePeriod(entries: readonly HistoryEntry[]): WinratePeriod {
 /**
  * Computes daily and monthly winrate statistics using Malaysia Time (MYT, UTC+8).
  */
+/**
+ * Evaluates real completed Variant B setups across the available broker candle window
+ * for both Gold (XAU_USD) and WTI (WTICO_USD), using exact RR 1:1 levels.
+ * - Low & Medium Risk: counted when price enters the zone within 1h and hits TP or SL.
+ * - High Risk: straight-to-TP runs (without needing pullback) are counted as TP wins,
+ *   while SL-first hits are counted as SL losses in true chronological candle order.
+ */
+export function collectResolvedHistoryFromCandles(
+  candlesByTf: Record<Timeframe, Candle[]>,
+  instrument: InstrumentId,
+  nowMs: number = Date.now()
+): HistoryEntry[] {
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  const states: Record<Timeframe, TimeframeState> = {
+    M1: analyzeTimeframe(candlesByTf.M1 ?? [], instrument, 'M1'),
+    M5: analyzeTimeframe(candlesByTf.M5 ?? [], instrument, 'M5'),
+    M15: analyzeTimeframe(candlesByTf.M15 ?? [], instrument, 'M15'),
+    M30: analyzeTimeframe(candlesByTf.M30 ?? [], instrument, 'M30'),
+    H1: analyzeTimeframe(candlesByTf.H1 ?? [], instrument, 'H1'),
+    H4: analyzeTimeframe(candlesByTf.H4 ?? [], instrument, 'H4'),
+    D1: analyzeTimeframe(candlesByTf.D1 ?? [], instrument, 'D1'),
+  };
+
+  const h1Segments = getH1DirectionSegments(states.H1);
+  if (h1Segments.length === 0) return [];
+
+  const resolved: HistoryEntry[] = [];
+  const seenIds = new Set<string>();
+  const lastClosedByTier: Record<RiskTier, number> = { low: 0, medium: 0, high: 0 };
+
+  const recordCandidate = (params: {
+    tier: RiskTier;
+    direction: 'BUY' | 'SELL';
+    tradeTf: Timeframe;
+    triggerTf: Timeframe;
+    entryBo: BreakoutEvent;
+    triggerCandles: readonly Candle[];
+    nextH1FlipTime: number;
+    chainLabel: string;
+  }) => {
+    const { tier, direction, triggerTf, entryBo, triggerCandles, nextH1FlipTime, chainLabel } = params;
+    if (entryBo.time < lastClosedByTier[tier]) return;
+    if (entryBo.closeTime > nowMs) return;
+
+    const id = `res-${instrument}-${tier}-${direction}-${entryBo.time}`;
+    if (seenIds.has(id)) return;
+
+    const levels = computeZoneAndLevels(entryBo, direction, tier, instrument);
+    if (!levels) return;
+
+    const evalRes = evaluateSetupCandlesOutcome(
+      {
+        direction,
+        riskTier: tier,
+        zoneTop: levels.zoneTop,
+        zoneBottom: levels.zoneBottom,
+        tpPrice: levels.tpPrice,
+        slPrice: levels.slPrice,
+        entryBoCloseTime: entryBo.closeTime,
+        enteredZone: false,
+        triggerTf,
+      },
+      triggerCandles,
+      {
+        maxTimeMs: Math.min(nextH1FlipTime, nowMs + 1),
+        expiresAtMs: entryBo.closeTime + SETUP_EXPIRY_MS,
+      }
+    );
+
+    if (!evalRes) return;
+
+    seenIds.add(id);
+    const closedAt = Math.min(nowMs, evalRes.closedAt);
+    lastClosedByTier[tier] = closedAt;
+    const rule = TIER_RULES[tier];
+
+    resolved.push({
+      id,
+      instrument,
+      symbol: cfg.symbol,
+      riskTier: tier,
+      direction,
+      directionTf: 'H1',
+      tradeTf: triggerTf,
+      entryPrice: levels.entryPrice,
+      zoneTop: levels.zoneTop,
+      zoneBottom: levels.zoneBottom,
+      tpPrice: levels.tpPrice,
+      slPrice: levels.slPrice,
+      outcome: evalRes.outcome,
+      pips: evalRes.outcome === 'TP' ? levels.tpPips : -levels.slPips,
+      openedAt: entryBo.closeTime,
+      closedAt,
+      note: evalRes.straightToTp
+        ? `${rule.tierLabel} · Terus ke TP · ${chainLabel}`
+        : `${rule.tierLabel} · ${chainLabel}`,
+    });
+  };
+
+  for (let segIdx = 0; segIdx < h1Segments.length; segIdx++) {
+    const seg = h1Segments[segIdx];
+    const h1Flip = seg.flipBo;
+    const dir = seg.direction;
+    const oppDir: 'BUY' | 'SELL' = dir === 'BUY' ? 'SELL' : 'BUY';
+    const nextH1FlipTime =
+      segIdx + 1 < h1Segments.length
+        ? h1Segments[segIdx + 1].flipBo.time
+        : Number.POSITIVE_INFINITY;
+    const h1FlipLabel = `H1 flip ${dir} (${formatTimeShort(h1Flip.time)})`;
+
+    // M15 BOs in this H1 segment
+    const m15Bos = states.M15.breakouts.filter(
+      (b) =>
+        b.direction === dir &&
+        isStrictlyAfterAnchor(b, h1Flip.closeTime) &&
+        b.time < nextH1FlipTime
+    );
+
+    for (let i = 0; i < m15Bos.length; i++) {
+      const m15Bo = m15Bos[i];
+      const nextM15Time = i + 1 < m15Bos.length ? m15Bos[i + 1].time : nextH1FlipTime;
+
+      const m5Vrs = states.M5.breakouts.filter(
+        (b) =>
+          b.direction === oppDir &&
+          isStrictlyAfterAnchor(b, m15Bo.closeTime) &&
+          b.time < nextM15Time
+      );
+      const firstM5Vr = m5Vrs[0];
+
+      // Medium Risk: direct M5 BO before first M5 VR
+      const medUpper = firstM5Vr ? firstM5Vr.time : nextM15Time;
+      const directM5Bos = states.M5.breakouts.filter(
+        (b) =>
+          b.direction === dir &&
+          isStrictlyAfterAnchor(b, m15Bo.closeTime) &&
+          b.time < medUpper
+      );
+      for (const m5Bo of directM5Bos) {
+        recordCandidate({
+          tier: 'medium',
+          direction: dir,
+          tradeTf: 'M15',
+          triggerTf: 'M5',
+          entryBo: m5Bo,
+          triggerCandles: candlesByTf.M5 ?? [],
+          nextH1FlipTime,
+          chainLabel: `${h1FlipLabel} → M15 ${dir} (${formatTimeShort(m15Bo.time)}) → M5 BO terus (${formatTimeShort(m5Bo.time)})`,
+        });
+      }
+
+      // Low Risk: M5 CF after M5 VR
+      for (let v = 0; v < m5Vrs.length; v++) {
+        const vr = m5Vrs[v];
+        const nextVrTime = v + 1 < m5Vrs.length ? m5Vrs[v + 1].time : nextM15Time;
+        const m5Cfs = states.M5.breakouts.filter(
+          (b) =>
+            b.direction === dir &&
+            isStrictlyAfterAnchor(b, vr.closeTime) &&
+            b.time < nextVrTime
+        );
+        for (const cf of m5Cfs) {
+          recordCandidate({
+            tier: 'low',
+            direction: dir,
+            tradeTf: 'M15',
+            triggerTf: 'M5',
+            entryBo: cf,
+            triggerCandles: candlesByTf.M5 ?? [],
+            nextH1FlipTime,
+            chainLabel: `${h1FlipLabel} → M15 ${dir} (${formatTimeShort(m15Bo.time)}) → M5 VR (${formatTimeShort(vr.time)}) → M5 CF (${formatTimeShort(cf.time)})`,
+          });
+        }
+      }
+    }
+
+    // High Risk: M5 BO -> M1 VR -> M1 CF (counts straight-to-TP without pullback!)
+    const m5Bos = states.M5.breakouts.filter(
+      (b) =>
+        b.direction === dir &&
+        isStrictlyAfterAnchor(b, h1Flip.closeTime) &&
+        b.time < nextH1FlipTime
+    );
+
+    for (let i = 0; i < m5Bos.length; i++) {
+      const m5Bo = m5Bos[i];
+      const nextM5Time = i + 1 < m5Bos.length ? m5Bos[i + 1].time : nextH1FlipTime;
+
+      const m1Vrs = states.M1.breakouts.filter(
+        (b) =>
+          b.direction === oppDir &&
+          isStrictlyAfterAnchor(b, m5Bo.closeTime) &&
+          b.time < nextM5Time
+      );
+
+      for (let v = 0; v < m1Vrs.length; v++) {
+        const vr = m1Vrs[v];
+        const nextVrTime = v + 1 < m1Vrs.length ? m1Vrs[v + 1].time : nextM5Time;
+        const m1Cfs = states.M1.breakouts.filter(
+          (b) =>
+            b.direction === dir &&
+            isStrictlyAfterAnchor(b, vr.closeTime) &&
+            b.time < nextVrTime
+        );
+        for (const cf of m1Cfs) {
+          recordCandidate({
+            tier: 'high',
+            direction: dir,
+            tradeTf: 'M5',
+            triggerTf: 'M1',
+            entryBo: cf,
+            triggerCandles: candlesByTf.M1 ?? [],
+            nextH1FlipTime,
+            chainLabel: `${h1FlipLabel} → M5 ${dir} (${formatTimeShort(m5Bo.time)}) → M1 VR (${formatTimeShort(vr.time)}) → M1 CF (${formatTimeShort(cf.time)})`,
+          });
+        }
+      }
+    }
+  }
+
+  return resolved.sort((a, b) => b.closedAt - a.closedAt);
+}
+
+/**
+ * Merges multiple HistoryEntry lists, deduplicating by entry ID and sorting newest first.
+ */
+export function mergeHistoryEntries(
+  ...lists: readonly (readonly HistoryEntry[])[]
+): HistoryEntry[] {
+  const byId = new Map<string, HistoryEntry>();
+  for (const list of lists) {
+    for (const entry of list) {
+      if (!byId.has(entry.id)) {
+        byId.set(entry.id, entry);
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => b.closedAt - a.closedAt);
+}
+
 export function computeWinrate(
   history: readonly HistoryEntry[],
   nowMs: number

@@ -5,9 +5,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as webpush from 'web-push';
 import type { PushSubscription as WebPushSubscription } from 'web-push';
-import { formatPrice, scanVariantBSetups } from './src/lib/sopBonker.js';
+import {
+  collectResolvedHistoryFromCandles,
+  computeWinrate,
+  formatPrice,
+  mergeHistoryEntries,
+  reconcileTrackedSetups,
+  scanVariantBSetups,
+} from './src/lib/sopBonker.js';
 import type {
   Candle,
+  HistoryEntry,
   InstrumentId,
   MarketFeedStatus,
   MultiTfResponse,
@@ -975,8 +983,10 @@ function buildTelegramSetupMessage(setup: TradeSetup): string {
     `<b>Status:</b> ${e(setup.statusLabel)}`,
     ``,
     `<b>Zon Entry:</b> ${e(formatPrice(setup.zoneBottom, setup.instrument))} – ${e(formatPrice(setup.zoneTop, setup.instrument))}`,
-    `<b>SL:</b> ${e(formatPrice(setup.slPrice, setup.instrument))}`,
-    `<b>TP:</b> ${e(formatPrice(setup.tpPrice, setup.instrument))}`,
+    `<b>Entry:</b> ${e(formatPrice(setup.entryPrice, setup.instrument))}`,
+    `<b>SL:</b> ${e(formatPrice(setup.slPrice, setup.instrument))} (-${setup.slPips}p)`,
+    `<b>TP:</b> ${e(formatPrice(setup.tpPrice, setup.instrument))} (+${setup.tpPips}p)`,
+    `<b>R:R:</b> ${e(setup.riskReward)}`,
     ``,
     `<b>Rantaian:</b> ${e(setup.chainLabel)}`,
   ].join('\n');
@@ -991,36 +1001,104 @@ async function notifyTelegramSetup(setup: TradeSetup): Promise<void> {
   await sendTelegramMessage(buildTelegramSetupMessage(setup));
 }
 
+const HISTORY_FILE = path.join(DATA_DIR, 'history-v3.json');
+const HISTORY_MAX = 500;
+
+function loadServerHistory(): HistoryEntry[] {
+  try {
+    if (fs.existsSync(HISTORY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8')) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed as HistoryEntry[];
+      }
+    }
+  } catch {
+    // Start clean if unreadable
+  }
+  return [];
+}
+
+let serverHistory: HistoryEntry[] = loadServerHistory();
+const serverTrackedSetups: Partial<Record<InstrumentId, Partial<Record<RiskTier, TradeSetup>>>> = {};
+const serverResolvedIds = new Set<string>(serverHistory.map((h) => h.id.replace(/^res-/, '')));
+
+function saveServerHistory(): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(HISTORY_FILE, JSON.stringify(serverHistory.slice(0, HISTORY_MAX)), { mode: 0o600 });
+  } catch {
+    // Keep in memory if write fails
+  }
+}
+
+async function getLatestInstrumentPayload(instrument: InstrumentId, nowMs: number): Promise<MultiTfResponse | null> {
+  if (HAS_OANDA_KEY) {
+    try {
+      const entries = await Promise.all(
+        ALLOWED_TIMEFRAMES.map(async (tf) => [tf, await fetchOandaCandles(instrument, tf, 320)] as const)
+      );
+      const candlesByTf = Object.fromEntries(entries) as Record<Timeframe, Candle[]>;
+      return {
+        instrument,
+        mode: 'oanda',
+        environment: OANDA_ENV,
+        bid: 0,
+        ask: 0,
+        changePct: 0,
+        updatedAt: nowMs,
+        candlesByTf,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return getTvFeedPayload(instrument);
+}
+
+function syncInstrumentHistory(
+  instrument: InstrumentId,
+  candlesByTf: Record<Timeframe, Candle[]>,
+  scan: ReturnType<typeof scanVariantBSetups>,
+  nowMs: number
+): void {
+  const fromCandles = collectResolvedHistoryFromCandles(candlesByTf, instrument, nowMs);
+  const latestByTf: Partial<Record<Timeframe, Candle | null>> = {
+    M1: candlesByTf.M1?.[candlesByTf.M1.length - 1] ?? null,
+    M5: candlesByTf.M5?.[candlesByTf.M5.length - 1] ?? null,
+    M15: candlesByTf.M15?.[candlesByTf.M15.length - 1] ?? null,
+  };
+  const rec = reconcileTrackedSetups(
+    serverTrackedSetups[instrument],
+    scan.setups,
+    latestByTf,
+    nowMs,
+    serverResolvedIds,
+    scannerInitialized,
+    candlesByTf
+  );
+  serverTrackedSetups[instrument] = rec.nextTracked;
+
+  const prevLen = serverHistory.length;
+  const merged = mergeHistoryEntries(rec.resolved, fromCandles, serverHistory).slice(0, HISTORY_MAX);
+  const changed = merged.length !== prevLen || rec.resolved.length > 0 || fromCandles.some((e) => !serverHistory.some((s) => s.id === e.id));
+  if (changed) {
+    serverHistory = merged;
+    for (const item of serverHistory) {
+      serverResolvedIds.add(item.id.replace(/^res-/, ''));
+    }
+    saveServerHistory();
+  }
+}
+
 async function runBackgroundSetupScan(): Promise<void> {
   const nowMs = Date.now();
   for (const instrument of ALLOWED_INSTRUMENTS) {
-    let payload: MultiTfResponse | null = null;
-    if (HAS_OANDA_KEY) {
-      try {
-        const entries = await Promise.all(
-          ALLOWED_TIMEFRAMES.map(async (tf) => [tf, await fetchOandaCandles(instrument, tf, 320)] as const)
-        );
-        const candlesByTf = Object.fromEntries(entries) as Record<Timeframe, Candle[]>;
-        payload = {
-          instrument,
-          mode: 'oanda',
-          environment: OANDA_ENV,
-          bid: 0,
-          ask: 0,
-          changePct: 0,
-          updatedAt: nowMs,
-          candlesByTf,
-        };
-      } catch {
-        payload = null;
-      }
-    } else {
-      payload = getTvFeedPayload(instrument);
-    }
-
+    const payload = await getLatestInstrumentPayload(instrument, nowMs);
     if (!payload) continue;
 
     const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
+    syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
+
     for (const tier of ['low', 'medium', 'high'] as RiskTier[]) {
       const setup = scan.setups[tier];
       if (!setup) continue;
@@ -1170,6 +1248,40 @@ app.post('/api/telegram/preferences', (req: Request, res: Response) => {
   telegramTiers = next;
   saveTelegramTiers();
   res.json({ ok: true, tiers: { ...telegramTiers } });
+});
+
+// Bonker Live Summary & Winrate endpoint (Gold & WTI RR 1:1 setups + Daily/Monthly winrate)
+app.get('/api/bonker/summary', async (_req: Request, res: Response) => {
+  const nowMs = Date.now();
+  const instruments: Record<string, unknown> = {};
+
+  for (const instrument of ALLOWED_INSTRUMENTS) {
+    const payload = await getLatestInstrumentPayload(instrument, nowMs);
+    if (!payload) {
+      instruments[instrument] = { ready: false, setups: { low: null, medium: null, high: null } };
+      continue;
+    }
+    const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
+    syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
+    instruments[instrument] = {
+      ready: true,
+      mode: payload.mode,
+      bid: payload.bid,
+      ask: payload.ask,
+      updatedAt: payload.updatedAt,
+      candleCueDaily: scan.candleCueDaily,
+      candleCueHourly: scan.candleCueHourly,
+      setups: scan.setups,
+      tiers: scan.tiers,
+    };
+  }
+
+  res.json({
+    updatedAt: nowMs,
+    instruments,
+    history: serverHistory,
+    winrate: computeWinrate(serverHistory, nowMs),
+  });
 });
 
 app.get('/api/market/status', (_req: Request, res: Response) => {

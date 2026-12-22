@@ -9,9 +9,11 @@ import { ToastNotifications } from './components/ToastNotifications';
 import { TopBar, type ActiveTab } from './components/TopBar';
 import { TradingViewChart } from './components/TradingViewChart';
 import {
+  collectResolvedHistoryFromCandles,
   computeWinrate,
   formatPrice,
   INSTRUMENT_CONFIG,
+  mergeHistoryEntries,
   reconcileTrackedSetups,
   scanVariantBSetups,
   TRADINGVIEW_SYMBOLS,
@@ -42,7 +44,7 @@ import {
   type NotificationPermissionState,
 } from './utils/notifications';
 
-const STORAGE_KEY_HISTORY = 'bonker_live_history_v2';
+const STORAGE_KEY_HISTORY = 'bonker_live_history_v3';
 const STORAGE_KEY_PREFS = 'bonker_live_prefs_v2';
 
 interface SavedPrefs {
@@ -318,6 +320,23 @@ export default function App() {
       }
     };
 
+    const fetchServerSummary = async () => {
+      try {
+        const res = await fetch('/api/bonker/summary', { signal: controller.signal });
+        if (res.ok && active) {
+          const data = (await res.json()) as { history?: HistoryEntry[] };
+          if (Array.isArray(data.history) && data.history.length > 0) {
+            setHistory((prev) => mergeHistoryEntries(data.history!, prev).slice(0, 300));
+            for (const item of data.history) {
+              resolvedIdsRef.current.add(item.id.replace(/^res-/, ''));
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: client-side candle reconciliation still populates history
+      }
+    };
+
     const fetchInstrument = async (id: InstrumentId) => {
       const res = await fetch(`/api/market/multi?instrument=${encodeURIComponent(id)}`, {
         signal: controller.signal,
@@ -361,13 +380,23 @@ export default function App() {
           };
           const wasInitialized = Boolean(initializedRef.current[payload.instrument]);
 
+          const historicalFromCandles = collectResolvedHistoryFromCandles(
+            payload.candlesByTf,
+            payload.instrument,
+            nowMs
+          );
+          for (const h of historicalFromCandles) {
+            newHistoryRecords.push(h);
+          }
+
           const recResult = reconcileTrackedSetups(
             trackedRef.current[payload.instrument],
             scan.setups,
             latestByTf,
             nowMs,
             resolvedIdsRef.current,
-            wasInitialized
+            wasInitialized,
+            payload.candlesByTf
           );
 
           trackedRef.current[payload.instrument] = recResult.nextTracked;
@@ -399,7 +428,7 @@ export default function App() {
         }
 
         if (newHistoryRecords.length > 0) {
-          setHistory((prev) => [...newHistoryRecords, ...prev]);
+          setHistory((prev) => mergeHistoryEntries(newHistoryRecords, prev).slice(0, 300));
         }
       } catch {
         if (active) {
@@ -409,6 +438,7 @@ export default function App() {
     };
 
     fetchStatus();
+    fetchServerSummary();
     tick();
     const timer = window.setInterval(tick, 3000);
 
