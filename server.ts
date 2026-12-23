@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as webpush from 'web-push';
@@ -937,6 +938,59 @@ function escapeTelegramHtml(text: string): string {
   return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+const TELEGRAM_FRESH_ON_BOOT_MS = 10 * 60_000;
+const telegramInFlightIds = new Set<string>();
+
+function sanitizeTelegramError(err: unknown): string {
+  const e = err as { name?: string; code?: string; message?: string; cause?: { code?: string; message?: string } };
+  const parts = [
+    e?.code,
+    e?.cause?.code,
+    e?.name,
+    e?.message,
+    e?.cause?.message,
+  ].filter((p): p is string => typeof p === 'string' && p.length > 0);
+  const raw = parts.join(' | ') || 'unknown error';
+  const scrubbed = TELEGRAM_BOT_TOKEN ? raw.split(TELEGRAM_BOT_TOKEN).join('[REDACTED]') : raw;
+  return scrubbed.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot[REDACTED]').slice(0, 220);
+}
+
+function postTelegramHttpsIpv4(payloadJson: string, timeoutMs = 15_000): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const bodyBuf = Buffer.from(payloadJson, 'utf8');
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+        method: 'POST',
+        family: 4, // Force IPv4 to avoid Node 22 undici IPv6/Happy Eyeballs errors on Render
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': bodyBuf.length,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error('Telegram request timed out'), { code: 'ETIMEDOUT' }));
+    });
+    req.on('error', reject);
+    req.write(bodyBuf);
+    req.end();
+  });
+}
+
 async function sendTelegramMessage(text: string): Promise<{ ok: boolean; message: string }> {
   if (!TELEGRAM_CONFIGURED) {
     return {
@@ -944,30 +998,55 @@ async function sendTelegramMessage(text: string): Promise<{ ok: boolean; message
       message: 'Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan.',
     };
   }
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: TELEGRAM_CHAT_ID,
-        text,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
-    if (res.ok && data.ok) {
-      return { ok: true, message: 'Mesej Telegram berjaya dihantar.' };
+  const payloadJson = JSON.stringify({
+    chat_id: TELEGRAM_CHAT_ID,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  });
+
+  const maxAttempts = 3;
+  const retryDelaysMs = [800, 2000];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await postTelegramHttpsIpv4(payloadJson, 15_000);
+      let data: { ok?: boolean; description?: string; parameters?: { retry_after?: number } } = {};
+      try {
+        data = JSON.parse(res.body) as typeof data;
+      } catch {
+        data = {};
+      }
+
+      if (res.status >= 200 && res.status < 300 && data.ok) {
+        return { ok: true, message: 'Mesej Telegram berjaya dihantar.' };
+      }
+
+      const reason =
+        typeof data.description === 'string' ? data.description.slice(0, 200) : `HTTP ${res.status}`;
+      const retryable = res.status === 429 || res.status >= 500 || res.status === 0;
+      console.warn(`[Telegram] Gagal menghantar mesej (percubaan ${attempt}/${maxAttempts}): ${reason}`);
+
+      if (retryable && attempt < maxAttempts) {
+        const retryAfterMs =
+          typeof data.parameters?.retry_after === 'number' && data.parameters.retry_after > 0
+            ? Math.min(data.parameters.retry_after * 1000, 10_000)
+            : retryDelaysMs[attempt - 1] ?? 1500;
+        await new Promise((r) => setTimeout(r, retryAfterMs));
+        continue;
+      }
+      return { ok: false, message: `Telegram menolak mesej: ${reason}` };
+    } catch (err) {
+      const detail = sanitizeTelegramError(err);
+      console.warn(`[Telegram] Ralat rangkaian semasa menghantar mesej (percubaan ${attempt}/${maxAttempts}): ${detail}`);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt - 1] ?? 1500));
+        continue;
+      }
+      return { ok: false, message: 'Ralat rangkaian semasa menghubungi Telegram.' };
     }
-    // Never include the request URL (it contains the bot token) in logs or responses
-    const reason = typeof data.description === 'string' ? data.description.slice(0, 200) : `HTTP ${res.status}`;
-    console.warn(`[Telegram] Gagal menghantar mesej: ${reason}`);
-    return { ok: false, message: `Telegram menolak mesej: ${reason}` };
-  } catch {
-    console.warn('[Telegram] Ralat rangkaian semasa menghantar mesej.');
-    return { ok: false, message: 'Ralat rangkaian semasa menghubungi Telegram.' };
   }
+  return { ok: false, message: 'Ralat rangkaian semasa menghubungi Telegram.' };
 }
 
 function buildTelegramSetupMessage(setup: TradeSetup): string {
@@ -992,13 +1071,23 @@ function buildTelegramSetupMessage(setup: TradeSetup): string {
   ].join('\n');
 }
 
-async function notifyTelegramSetup(setup: TradeSetup): Promise<void> {
-  if (!TELEGRAM_CONFIGURED) return;
-  if (!telegramTiers[setup.riskTier]) return;
-  if (telegramSentIds.has(setup.id)) return;
-  // Mark before sending so the same setup ID is never sent twice, even if a later scan overlaps
-  rememberTelegramSentId(setup.id);
-  await sendTelegramMessage(buildTelegramSetupMessage(setup));
+async function notifyTelegramSetup(setup: TradeSetup): Promise<boolean> {
+  if (!TELEGRAM_CONFIGURED) return false;
+  if (!telegramTiers[setup.riskTier]) return false;
+  if (telegramSentIds.has(setup.id) || telegramInFlightIds.has(setup.id)) return false;
+
+  telegramInFlightIds.add(setup.id);
+  try {
+    const result = await sendTelegramMessage(buildTelegramSetupMessage(setup));
+    if (result.ok) {
+      rememberTelegramSentId(setup.id);
+      console.log(`[Telegram] Setup dihantar: ${setup.instrument} ${setup.riskTier} ${setup.direction} (${setup.id})`);
+      return true;
+    }
+    return false;
+  } finally {
+    telegramInFlightIds.delete(setup.id);
+  }
 }
 
 const HISTORY_FILE = path.join(DATA_DIR, 'history-v3.json');
@@ -1090,46 +1179,62 @@ function syncInstrumentHistory(
   }
 }
 
-async function runBackgroundSetupScan(): Promise<void> {
-  const nowMs = Date.now();
-  for (const instrument of ALLOWED_INSTRUMENTS) {
-    const payload = await getLatestInstrumentPayload(instrument, nowMs);
-    if (!payload) continue;
+async function dispatchSetupAlerts(
+  instrument: InstrumentId,
+  scan: ReturnType<typeof scanVariantBSetups>,
+  nowMs: number,
+  isBootSeed: boolean
+): Promise<void> {
+  for (const tier of ['low', 'medium', 'high'] as RiskTier[]) {
+    const setup = scan.setups[tier];
+    if (!setup) continue;
 
-    const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
-    syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
-
-    for (const tier of ['low', 'medium', 'high'] as RiskTier[]) {
-      const setup = scan.setups[tier];
-      if (!setup) continue;
-
-      if (!scannerInitialized) {
-        // Seed currently active setup IDs on first boot so we don't spam stale setups
+    if (isBootSeed) {
+      const ageMs = nowMs - setup.entryBoCloseTime;
+      if (ageMs > TELEGRAM_FRESH_ON_BOOT_MS) {
+        // Seed older setups on cold-start so we don't spam stale alerts
         rememberSentId(setup.id);
         if (TELEGRAM_CONFIGURED && !telegramSentIds.has(setup.id)) rememberTelegramSentId(setup.id);
         continue;
       }
-
-      // Telegram alert (independent dedupe so Telegram still works if Web Push already recorded the ID)
-      await notifyTelegramSetup(setup);
-
-      if (sentSetupIds.has(setup.id)) continue;
-      rememberSentId(setup.id);
-
-      await broadcastWebPush(
-        {
-          title: `Setup Baru · ${setup.symbol} ${setup.direction} (${setup.tierLabel})`,
-          body: `Zon ${formatPrice(setup.zoneBottom, instrument)}–${formatPrice(setup.zoneTop, instrument)} · TP ${formatPrice(setup.tpPrice, instrument)} · SL ${formatPrice(setup.slPrice, instrument)}`,
-          tag: setup.id,
-          url: '/',
-          instrument: setup.instrument,
-          riskTier: setup.riskTier,
-        },
-        { filterTier: setup.riskTier }
-      );
     }
+
+    // Telegram alert (independent dedupe; only marks sent on confirmed delivery)
+    await notifyTelegramSetup(setup);
+
+    if (sentSetupIds.has(setup.id)) continue;
+    rememberSentId(setup.id);
+
+    await broadcastWebPush(
+      {
+        title: `Setup Baru · ${setup.symbol} ${setup.direction} (${setup.tierLabel})`,
+        body: `Zon ${formatPrice(setup.zoneBottom, instrument)}–${formatPrice(setup.zoneTop, instrument)} · TP ${formatPrice(setup.tpPrice, instrument)} · SL ${formatPrice(setup.slPrice, instrument)}`,
+        tag: setup.id,
+        url: '/',
+        instrument: setup.instrument,
+        riskTier: setup.riskTier,
+      },
+      { filterTier: setup.riskTier }
+    );
   }
-  scannerInitialized = true;
+}
+
+async function runBackgroundSetupScan(): Promise<void> {
+  const nowMs = Date.now();
+  const isBootSeed = !scannerInitialized;
+  let scannedAny = false;
+  for (const instrument of ALLOWED_INSTRUMENTS) {
+    const payload = await getLatestInstrumentPayload(instrument, nowMs);
+    if (!payload) continue;
+    scannedAny = true;
+
+    const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
+    syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
+    await dispatchSetupAlerts(instrument, scan, nowMs, isBootSeed);
+  }
+  if (scannedAny) {
+    scannerInitialized = true;
+  }
 }
 
 // Start live TradingView OANDA WebSocket streams immediately at boot
@@ -1263,6 +1368,7 @@ app.get('/api/bonker/summary', async (_req: Request, res: Response) => {
     }
     const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
     syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
+    dispatchSetupAlerts(instrument, scan, nowMs, !scannerInitialized).catch(() => {});
     instruments[instrument] = {
       ready: true,
       mode: payload.mode,
@@ -1473,7 +1579,7 @@ async function startServer(): Promise<void> {
     }, 5_000);
     setInterval(() => {
       runBackgroundSetupScan().catch(() => {});
-    }, 60_000);
+    }, 30_000);
   });
 }
 

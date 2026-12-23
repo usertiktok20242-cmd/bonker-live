@@ -2,6 +2,7 @@
 import "dotenv/config";
 import express from "express";
 import fs from "node:fs";
+import https from "node:https";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as webpush from "web-push";
@@ -66,7 +67,7 @@ var TIER_RULES = {
     cfTypeLabel: "2-TF M15 \u2192 M5 VR \u2192 M5 CF",
     minZonePips: 20,
     slBufferPips: 30,
-    tpPips: 70
+    rrRatio: 1
   },
   medium: {
     tierLabel: "Medium Risk",
@@ -74,7 +75,7 @@ var TIER_RULES = {
     cfTypeLabel: "H1 \u2192 M15 \u2192 M5 BO (Pra-VR)",
     minZonePips: 20,
     slBufferPips: 30,
-    tpPips: 70
+    rrRatio: 1
   },
   high: {
     tierLabel: "High Risk",
@@ -82,7 +83,7 @@ var TIER_RULES = {
     cfTypeLabel: "H1 \u2192 M5 \u2192 M1 VR \u2192 M1 CF",
     minZonePips: 10,
     slBufferPips: 15,
-    tpPips: 40
+    rrRatio: 1
   }
 };
 function roundPrice(price, instrument) {
@@ -359,26 +360,7 @@ function getH1DirectionSegments(h1State) {
 function isStrictlyAfterAnchor(bo, anchorCloseTime) {
   return bo.time >= anchorCloseTime && bo.brokenPivot.time >= anchorCloseTime;
 }
-function buildValidatedSetup(params) {
-  const {
-    instrument,
-    tier,
-    direction,
-    directionTf,
-    tradeTf,
-    triggerTf,
-    h1FlipBo,
-    entryBo,
-    entryTfCandles,
-    h1Breakouts,
-    nowMs,
-    hasVr,
-    vrTf,
-    vrNote,
-    cfNote,
-    sopSummary,
-    chainLabel
-  } = params;
+function computeZoneAndLevels(entryBo, direction, tier, instrument) {
   const cfg = INSTRUMENT_CONFIG[instrument];
   const rule = TIER_RULES[tier];
   const brokenClose = entryBo.brokenPivot.price;
@@ -403,19 +385,78 @@ function buildValidatedSetup(params) {
   const zoneSizePips = toPips(zoneTop - zoneBottom, instrument);
   const slBuffer = rule.slBufferPips * cfg.pipSize;
   const slPrice = direction === "SELL" ? roundPrice(Math.max(entryBo.oppositePivotWick, zoneTop) + slBuffer, instrument) : roundPrice(Math.min(entryBo.oppositePivotWick, zoneBottom) - slBuffer, instrument);
+  const entryPrice = direction === "SELL" ? zoneBottom : zoneTop;
   const entryEdgePrice = direction === "SELL" ? zoneTop : zoneBottom;
-  const tpDist = rule.tpPips * cfg.pipSize;
-  const tpPrice = direction === "SELL" ? roundPrice(entryEdgePrice - tpDist, instrument) : roundPrice(entryEdgePrice + tpDist, instrument);
+  const riskDist = Math.abs(slPrice - entryPrice);
+  if (riskDist <= 1e-9) {
+    return null;
+  }
+  const tpDist = riskDist * rule.rrRatio;
+  const tpPrice = direction === "SELL" ? roundPrice(entryPrice - tpDist, instrument) : roundPrice(entryPrice + tpDist, instrument);
   if (direction === "SELL" && tpPrice >= zoneBottom - 1e-9) {
-    return { setup: null, invalidReason: void 0 };
+    return null;
   }
   if (direction === "BUY" && tpPrice <= zoneTop + 1e-9) {
-    return { setup: null, invalidReason: void 0 };
+    return null;
   }
-  const entryPrice = direction === "SELL" ? zoneBottom : zoneTop;
   const slPips = toPips(slPrice - entryPrice, instrument);
   const tpPips = toPips(tpPrice - entryPrice, instrument);
-  const rrRatio = slPips > 0 ? Math.round(tpPips / slPips * 10) / 10 : 0;
+  const rrRatio = slPips > 0 ? Math.round(tpPips / slPips * 100) / 100 : 0;
+  const riskReward = rrRatio === 1 ? "1 : 1" : `1 : ${rrRatio.toFixed(1)}`;
+  return {
+    zoneTop,
+    zoneBottom,
+    rawZonePips,
+    zoneSizePips,
+    entryPrice,
+    entryEdgePrice,
+    slPrice,
+    tpPrice,
+    slPips,
+    tpPips,
+    rrRatio,
+    riskReward
+  };
+}
+function buildValidatedSetup(params) {
+  const {
+    instrument,
+    tier,
+    direction,
+    directionTf,
+    tradeTf,
+    triggerTf,
+    h1FlipBo,
+    entryBo,
+    entryTfCandles,
+    h1Breakouts,
+    nowMs,
+    hasVr,
+    vrTf,
+    vrNote,
+    cfNote,
+    sopSummary,
+    chainLabel
+  } = params;
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  const rule = TIER_RULES[tier];
+  const levels = computeZoneAndLevels(entryBo, direction, tier, instrument);
+  if (!levels) {
+    return { setup: null, invalidReason: void 0 };
+  }
+  const {
+    zoneTop,
+    zoneBottom,
+    rawZonePips,
+    zoneSizePips,
+    entryPrice,
+    entryEdgePrice,
+    slPrice,
+    tpPrice,
+    slPips,
+    tpPips,
+    riskReward
+  } = levels;
   const oppDir = direction === "BUY" ? "SELL" : "BUY";
   const hasOppH1Flip = h1Breakouts.some(
     (b) => b.direction === oppDir && b.time > entryBo.time
@@ -442,11 +483,12 @@ function buildValidatedSetup(params) {
         enteredZone = true;
       }
     }
-    if (enteredZone) {
-      if (direction === "SELL" && c.low <= tpPrice) {
-        return { setup: null, invalidReason: "tp_hit" };
+    if (enteredZone || tier === "high") {
+      const outcome = evaluateSetupOutcome({ direction, tpPrice, slPrice }, c);
+      if (outcome === "SL") {
+        return { setup: null, invalidReason: "sl_broken" };
       }
-      if (direction === "BUY" && c.high >= tpPrice) {
+      if (outcome === "TP") {
         return { setup: null, invalidReason: "tp_hit" };
       }
     }
@@ -479,7 +521,7 @@ function buildValidatedSetup(params) {
     slPrice,
     tpPips,
     slPips,
-    riskReward: `1 : ${rrRatio.toFixed(1)}`,
+    riskReward,
     hasVr,
     vrTf,
     vrNote,
@@ -638,7 +680,7 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
         vrTf: "M5",
         vrNote: `M5 VR (${oppDir}) disahkan pada ${formatTimeShort(m5Vr.time)} MYT.`,
         cfNote: `M5 CF (${dir}) disahkan pada ${formatTimeShort(cfBo.time)} MYT.`,
-        sopSummary: `SOP Varian B: H1 flip ${dir} \u2192 M15 BO \u2192 M5 VR \u2192 M5 CF. Zon min 20p, SL +30p, TP 70p.`,
+        sopSummary: `SOP Varian B: H1 flip ${dir} \u2192 M15 BO \u2192 M5 VR \u2192 M5 CF. Zon min 20p, SL +30p, TP RR 1:1.`,
         chainLabel
       });
       if (built.setup) {
@@ -734,7 +776,7 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
           vrTf: null,
           vrNote: "Entry terus sebelum M5 VR terbentuk (akan diserahkan ke Low Risk jika VR muncul).",
           cfNote: `M5 BO ${dir} terus disahkan pada ${formatTimeShort(m5Bo.time)} MYT.`,
-          sopSummary: `Medium Risk: H1 flip ${dir} \u2192 M15 BO \u2192 M5 BO terus (pra-VR). Zon min 20p, SL +30p, TP 70p.`,
+          sopSummary: `Medium Risk: H1 flip ${dir} \u2192 M15 BO \u2192 M5 BO terus (pra-VR). Zon min 20p, SL +30p, TP RR 1:1.`,
           chainLabel
         });
         if (built.setup) {
@@ -836,7 +878,7 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
         vrTf: "M1",
         vrNote: `M1 VR (${oppDir}) disahkan pada ${formatTimeShort(m1Vr.time)} MYT.`,
         cfNote: `M1 CF (${dir}) disahkan pada ${formatTimeShort(m1Cf.time)} MYT.`,
-        sopSummary: `High Risk (Entry Awal M1): H1 flip ${dir} \u2192 M5 BO \u2192 M1 VR \u2192 M1 CF. Zon min 10p, SL +15p, TP 40p.`,
+        sopSummary: `High Risk (Entry Awal M1): H1 flip ${dir} \u2192 M5 BO \u2192 M1 VR \u2192 M1 CF. Zon min 10p, SL +15p, TP RR 1:1.`,
         chainLabel
       });
       if (built.setup) {
@@ -881,6 +923,335 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
     },
     candleCueDaily: states.D1.direction,
     candleCueHourly: states.H1.direction
+  };
+}
+function evaluateSetupCandlesOutcome(setup, candles, options) {
+  let entered = setup.enteredZone;
+  const tfMs = TF_TO_MS[setup.triggerTf];
+  const maxTimeMs = options?.maxTimeMs ?? Number.POSITIVE_INFINITY;
+  const expiresAtMs = options?.expiresAtMs ?? Number.POSITIVE_INFINITY;
+  for (const c of candles) {
+    if (c.time < setup.entryBoCloseTime) continue;
+    if (c.time >= maxTimeMs) break;
+    if (!entered && c.time > expiresAtMs) break;
+    if (!entered) {
+      if (setup.direction === "SELL" && c.high >= setup.zoneBottom) {
+        entered = true;
+      } else if (setup.direction === "BUY" && c.low <= setup.zoneTop) {
+        entered = true;
+      }
+    }
+    if (entered || setup.riskTier === "high") {
+      const outcome = evaluateSetupOutcome(setup, c);
+      if (outcome) {
+        return {
+          outcome,
+          closedAt: c.complete ? c.time + tfMs : c.time,
+          straightToTp: outcome === "TP" && !entered
+        };
+      }
+    }
+  }
+  return null;
+}
+function reconcileTrackedSetups(previousTracked, candidates, latestCandleByTf, nowMs = Date.now(), resolvedIds = /* @__PURE__ */ new Set(), emitNewAlerts = true, candlesByTf) {
+  const tiers = ["low", "medium", "high"];
+  const nextTracked = {};
+  const resolved = [];
+  const newlyActivated = [];
+  for (const tier of tiers) {
+    const prev = previousTracked?.[tier];
+    const cand = candidates[tier];
+    if (prev && !resolvedIds.has(prev.id)) {
+      const tfCandles = candlesByTf?.[prev.triggerTf];
+      let outcome = null;
+      let closedAt = nowMs;
+      let straightToTp = false;
+      if (tfCandles && tfCandles.length > 0) {
+        const evalRes = evaluateSetupCandlesOutcome(prev, tfCandles, {
+          expiresAtMs: prev.expiresAt
+        });
+        if (evalRes) {
+          outcome = evalRes.outcome;
+          closedAt = Math.min(nowMs, evalRes.closedAt);
+          straightToTp = evalRes.straightToTp;
+        }
+      } else {
+        const candle = latestCandleByTf[prev.triggerTf] ?? latestCandleByTf.M5 ?? null;
+        if (candle && (prev.enteredZone || prev.riskTier === "high")) {
+          outcome = evaluateSetupOutcome(prev, candle);
+          straightToTp = outcome === "TP" && !prev.enteredZone;
+        }
+      }
+      if (outcome) {
+        resolvedIds.add(prev.id);
+        const pips = outcome === "TP" ? prev.tpPips : -prev.slPips;
+        resolved.push({
+          id: `res-${prev.id}`,
+          instrument: prev.instrument,
+          symbol: prev.symbol,
+          riskTier: prev.riskTier,
+          direction: prev.direction,
+          directionTf: prev.directionTf,
+          tradeTf: prev.triggerTf,
+          entryPrice: prev.entryPrice,
+          zoneTop: prev.zoneTop,
+          zoneBottom: prev.zoneBottom,
+          tpPrice: prev.tpPrice,
+          slPrice: prev.slPrice,
+          outcome,
+          pips,
+          openedAt: prev.createdAt,
+          closedAt,
+          note: straightToTp ? `${prev.tierLabel} \xB7 Terus ke TP \xB7 ${prev.chainLabel}` : `${prev.tierLabel} \xB7 ${prev.chainLabel}`
+        });
+      }
+    }
+    if (cand && !resolvedIds.has(cand.id)) {
+      if (!prev || prev.id !== cand.id) {
+        nextTracked[tier] = cand;
+        if (emitNewAlerts) {
+          newlyActivated.push(cand);
+        }
+      } else {
+        nextTracked[tier] = {
+          ...prev,
+          enteredZone: prev.enteredZone || cand.enteredZone,
+          status: prev.enteredZone || cand.enteredZone ? "AKTIF" : "SEDIA",
+          statusLabel: prev.enteredZone || cand.enteredZone ? "Dalam Zon (Entry Aktif)" : "Tunggu Pullback Ke Zon",
+          zoneActionLabel: prev.enteredZone || cand.enteredZone ? "Harga sudah masuk zon" : `Tamat ${formatTimeShort(prev.expiresAt)} MYT`
+        };
+      }
+    }
+  }
+  return { nextTracked, resolved, newlyActivated };
+}
+function evaluateSetupOutcome(setup, candle) {
+  if (setup.direction === "BUY") {
+    if (candle.low <= setup.slPrice) return "SL";
+    if (candle.high >= setup.tpPrice) return "TP";
+  } else {
+    if (candle.high >= setup.slPrice) return "SL";
+    if (candle.low <= setup.tpPrice) return "TP";
+  }
+  return null;
+}
+function summarizePeriod(entries) {
+  const tiers = ["low", "medium", "high"];
+  const byTier = {};
+  for (const t of tiers) {
+    const sub = entries.filter((e) => e.riskTier === t);
+    const wins2 = sub.filter((e) => e.outcome === "TP").length;
+    const losses2 = sub.filter((e) => e.outcome === "SL").length;
+    const total2 = wins2 + losses2;
+    byTier[t] = {
+      tier: t,
+      wins: wins2,
+      losses: losses2,
+      total: total2,
+      winrate: total2 > 0 ? Math.round(wins2 / total2 * 1e3) / 10 : 0,
+      netPips: Math.round(sub.reduce((acc, e) => acc + e.pips, 0) * 10) / 10
+    };
+  }
+  const wins = entries.filter((e) => e.outcome === "TP").length;
+  const losses = entries.filter((e) => e.outcome === "SL").length;
+  const total = wins + losses;
+  const goldEntries = entries.filter((e) => e.instrument === "XAU_USD");
+  const goldWins = goldEntries.filter((e) => e.outcome === "TP").length;
+  const goldWinrate = goldEntries.length > 0 ? Math.round(goldWins / goldEntries.length * 1e3) / 10 : 0;
+  const wtiEntries = entries.filter((e) => e.instrument === "WTICO_USD");
+  const wtiWins = wtiEntries.filter((e) => e.outcome === "TP").length;
+  const wtiWinrate = wtiEntries.length > 0 ? Math.round(wtiWins / wtiEntries.length * 1e3) / 10 : 0;
+  return {
+    wins,
+    losses,
+    total,
+    winrate: total > 0 ? Math.round(wins / total * 1e3) / 10 : 0,
+    netPips: Math.round(entries.reduce((acc, e) => acc + e.pips, 0) * 10) / 10,
+    goldWinrate,
+    wtiWinrate,
+    byTier
+  };
+}
+function collectResolvedHistoryFromCandles(candlesByTf, instrument, nowMs = Date.now()) {
+  const cfg = INSTRUMENT_CONFIG[instrument];
+  const states = {
+    M1: analyzeTimeframe(candlesByTf.M1 ?? [], instrument, "M1"),
+    M5: analyzeTimeframe(candlesByTf.M5 ?? [], instrument, "M5"),
+    M15: analyzeTimeframe(candlesByTf.M15 ?? [], instrument, "M15"),
+    M30: analyzeTimeframe(candlesByTf.M30 ?? [], instrument, "M30"),
+    H1: analyzeTimeframe(candlesByTf.H1 ?? [], instrument, "H1"),
+    H4: analyzeTimeframe(candlesByTf.H4 ?? [], instrument, "H4"),
+    D1: analyzeTimeframe(candlesByTf.D1 ?? [], instrument, "D1")
+  };
+  const h1Segments = getH1DirectionSegments(states.H1);
+  if (h1Segments.length === 0) return [];
+  const resolved = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  const lastClosedByTier = { low: 0, medium: 0, high: 0 };
+  const recordCandidate = (params) => {
+    const { tier, direction, triggerTf, entryBo, triggerCandles, nextH1FlipTime, chainLabel } = params;
+    if (entryBo.time < lastClosedByTier[tier]) return;
+    if (entryBo.closeTime > nowMs) return;
+    const id = `res-${instrument}-${tier}-${direction}-${entryBo.time}`;
+    if (seenIds.has(id)) return;
+    const levels = computeZoneAndLevels(entryBo, direction, tier, instrument);
+    if (!levels) return;
+    const evalRes = evaluateSetupCandlesOutcome(
+      {
+        direction,
+        riskTier: tier,
+        zoneTop: levels.zoneTop,
+        zoneBottom: levels.zoneBottom,
+        tpPrice: levels.tpPrice,
+        slPrice: levels.slPrice,
+        entryBoCloseTime: entryBo.closeTime,
+        enteredZone: false,
+        triggerTf
+      },
+      triggerCandles,
+      {
+        maxTimeMs: Math.min(nextH1FlipTime, nowMs + 1),
+        expiresAtMs: entryBo.closeTime + SETUP_EXPIRY_MS
+      }
+    );
+    if (!evalRes) return;
+    seenIds.add(id);
+    const closedAt = Math.min(nowMs, evalRes.closedAt);
+    lastClosedByTier[tier] = closedAt;
+    const rule = TIER_RULES[tier];
+    resolved.push({
+      id,
+      instrument,
+      symbol: cfg.symbol,
+      riskTier: tier,
+      direction,
+      directionTf: "H1",
+      tradeTf: triggerTf,
+      entryPrice: levels.entryPrice,
+      zoneTop: levels.zoneTop,
+      zoneBottom: levels.zoneBottom,
+      tpPrice: levels.tpPrice,
+      slPrice: levels.slPrice,
+      outcome: evalRes.outcome,
+      pips: evalRes.outcome === "TP" ? levels.tpPips : -levels.slPips,
+      openedAt: entryBo.closeTime,
+      closedAt,
+      note: evalRes.straightToTp ? `${rule.tierLabel} \xB7 Terus ke TP \xB7 ${chainLabel}` : `${rule.tierLabel} \xB7 ${chainLabel}`
+    });
+  };
+  for (let segIdx = 0; segIdx < h1Segments.length; segIdx++) {
+    const seg = h1Segments[segIdx];
+    const h1Flip = seg.flipBo;
+    const dir = seg.direction;
+    const oppDir = dir === "BUY" ? "SELL" : "BUY";
+    const nextH1FlipTime = segIdx + 1 < h1Segments.length ? h1Segments[segIdx + 1].flipBo.time : Number.POSITIVE_INFINITY;
+    const h1FlipLabel = `H1 flip ${dir} (${formatTimeShort(h1Flip.time)})`;
+    const m15Bos = states.M15.breakouts.filter(
+      (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime) && b.time < nextH1FlipTime
+    );
+    for (let i = 0; i < m15Bos.length; i++) {
+      const m15Bo = m15Bos[i];
+      const nextM15Time = i + 1 < m15Bos.length ? m15Bos[i + 1].time : nextH1FlipTime;
+      const m5Vrs = states.M5.breakouts.filter(
+        (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m15Bo.closeTime) && b.time < nextM15Time
+      );
+      const firstM5Vr = m5Vrs[0];
+      const medUpper = firstM5Vr ? firstM5Vr.time : nextM15Time;
+      const directM5Bos = states.M5.breakouts.filter(
+        (b) => b.direction === dir && isStrictlyAfterAnchor(b, m15Bo.closeTime) && b.time < medUpper
+      );
+      for (const m5Bo of directM5Bos) {
+        recordCandidate({
+          tier: "medium",
+          direction: dir,
+          tradeTf: "M15",
+          triggerTf: "M5",
+          entryBo: m5Bo,
+          triggerCandles: candlesByTf.M5 ?? [],
+          nextH1FlipTime,
+          chainLabel: `${h1FlipLabel} \u2192 M15 ${dir} (${formatTimeShort(m15Bo.time)}) \u2192 M5 BO terus (${formatTimeShort(m5Bo.time)})`
+        });
+      }
+      for (let v = 0; v < m5Vrs.length; v++) {
+        const vr = m5Vrs[v];
+        const nextVrTime = v + 1 < m5Vrs.length ? m5Vrs[v + 1].time : nextM15Time;
+        const m5Cfs = states.M5.breakouts.filter(
+          (b) => b.direction === dir && isStrictlyAfterAnchor(b, vr.closeTime) && b.time < nextVrTime
+        );
+        for (const cf of m5Cfs) {
+          recordCandidate({
+            tier: "low",
+            direction: dir,
+            tradeTf: "M15",
+            triggerTf: "M5",
+            entryBo: cf,
+            triggerCandles: candlesByTf.M5 ?? [],
+            nextH1FlipTime,
+            chainLabel: `${h1FlipLabel} \u2192 M15 ${dir} (${formatTimeShort(m15Bo.time)}) \u2192 M5 VR (${formatTimeShort(vr.time)}) \u2192 M5 CF (${formatTimeShort(cf.time)})`
+          });
+        }
+      }
+    }
+    const m5Bos = states.M5.breakouts.filter(
+      (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime) && b.time < nextH1FlipTime
+    );
+    for (let i = 0; i < m5Bos.length; i++) {
+      const m5Bo = m5Bos[i];
+      const nextM5Time = i + 1 < m5Bos.length ? m5Bos[i + 1].time : nextH1FlipTime;
+      const m1Vrs = states.M1.breakouts.filter(
+        (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m5Bo.closeTime) && b.time < nextM5Time
+      );
+      for (let v = 0; v < m1Vrs.length; v++) {
+        const vr = m1Vrs[v];
+        const nextVrTime = v + 1 < m1Vrs.length ? m1Vrs[v + 1].time : nextM5Time;
+        const m1Cfs = states.M1.breakouts.filter(
+          (b) => b.direction === dir && isStrictlyAfterAnchor(b, vr.closeTime) && b.time < nextVrTime
+        );
+        for (const cf of m1Cfs) {
+          recordCandidate({
+            tier: "high",
+            direction: dir,
+            tradeTf: "M5",
+            triggerTf: "M1",
+            entryBo: cf,
+            triggerCandles: candlesByTf.M1 ?? [],
+            nextH1FlipTime,
+            chainLabel: `${h1FlipLabel} \u2192 M5 ${dir} (${formatTimeShort(m5Bo.time)}) \u2192 M1 VR (${formatTimeShort(vr.time)}) \u2192 M1 CF (${formatTimeShort(cf.time)})`
+          });
+        }
+      }
+    }
+  }
+  return resolved.sort((a, b) => b.closedAt - a.closedAt);
+}
+function mergeHistoryEntries(...lists) {
+  const byId = /* @__PURE__ */ new Map();
+  for (const list of lists) {
+    for (const entry of list) {
+      if (!byId.has(entry.id)) {
+        byId.set(entry.id, entry);
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => b.closedAt - a.closedAt);
+}
+function computeWinrate(history, nowMs) {
+  const nowMyt = new Date(nowMs + MYT_OFFSET_MS);
+  const year = nowMyt.getUTCFullYear();
+  const month = nowMyt.getUTCMonth();
+  const day = nowMyt.getUTCDate();
+  const dailyEntries = history.filter((e) => {
+    const d = new Date(e.closedAt + MYT_OFFSET_MS);
+    return d.getUTCFullYear() === year && d.getUTCMonth() === month && d.getUTCDate() === day;
+  });
+  const monthlyEntries = history.filter((e) => {
+    const d = new Date(e.closedAt + MYT_OFFSET_MS);
+    return d.getUTCFullYear() === year && d.getUTCMonth() === month;
+  });
+  return {
+    daily: summarizePeriod(dailyEntries),
+    monthly: summarizePeriod(monthlyEntries)
   };
 }
 function formatPrice(price, instrument) {
@@ -1592,6 +1963,57 @@ function rememberTelegramSentId(id) {
 function escapeTelegramHtml(text) {
   return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
+var TELEGRAM_FRESH_ON_BOOT_MS = 10 * 6e4;
+var telegramInFlightIds = /* @__PURE__ */ new Set();
+function sanitizeTelegramError(err) {
+  const e = err;
+  const parts = [
+    e?.code,
+    e?.cause?.code,
+    e?.name,
+    e?.message,
+    e?.cause?.message
+  ].filter((p) => typeof p === "string" && p.length > 0);
+  const raw = parts.join(" | ") || "unknown error";
+  const scrubbed = TELEGRAM_BOT_TOKEN ? raw.split(TELEGRAM_BOT_TOKEN).join("[REDACTED]") : raw;
+  return scrubbed.replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot[REDACTED]").slice(0, 220);
+}
+function postTelegramHttpsIpv4(payloadJson, timeoutMs = 15e3) {
+  return new Promise((resolve, reject) => {
+    const bodyBuf = Buffer.from(payloadJson, "utf8");
+    const req = https.request(
+      {
+        hostname: "api.telegram.org",
+        port: 443,
+        path: `/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+        method: "POST",
+        family: 4,
+        // Force IPv4 to avoid Node 22 undici IPv6/Happy Eyeballs errors on Render
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": bodyBuf.length
+        },
+        timeout: timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8")
+          });
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(Object.assign(new Error("Telegram request timed out"), { code: "ETIMEDOUT" }));
+    });
+    req.on("error", reject);
+    req.write(bodyBuf);
+    req.end();
+  });
+}
 async function sendTelegramMessage(text) {
   if (!TELEGRAM_CONFIGURED) {
     return {
@@ -1599,29 +2021,46 @@ async function sendTelegramMessage(text) {
       message: "Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan."
     };
   }
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: TELEGRAM_CHAT_ID,
-        text,
-        parse_mode: "HTML",
-        disable_web_page_preview: true
-      }),
-      signal: AbortSignal.timeout(15e3)
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok && data.ok) {
-      return { ok: true, message: "Mesej Telegram berjaya dihantar." };
+  const payloadJson = JSON.stringify({
+    chat_id: TELEGRAM_CHAT_ID,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true
+  });
+  const maxAttempts = 3;
+  const retryDelaysMs = [800, 2e3];
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await postTelegramHttpsIpv4(payloadJson, 15e3);
+      let data = {};
+      try {
+        data = JSON.parse(res.body);
+      } catch {
+        data = {};
+      }
+      if (res.status >= 200 && res.status < 300 && data.ok) {
+        return { ok: true, message: "Mesej Telegram berjaya dihantar." };
+      }
+      const reason = typeof data.description === "string" ? data.description.slice(0, 200) : `HTTP ${res.status}`;
+      const retryable = res.status === 429 || res.status >= 500 || res.status === 0;
+      console.warn(`[Telegram] Gagal menghantar mesej (percubaan ${attempt}/${maxAttempts}): ${reason}`);
+      if (retryable && attempt < maxAttempts) {
+        const retryAfterMs = typeof data.parameters?.retry_after === "number" && data.parameters.retry_after > 0 ? Math.min(data.parameters.retry_after * 1e3, 1e4) : retryDelaysMs[attempt - 1] ?? 1500;
+        await new Promise((r) => setTimeout(r, retryAfterMs));
+        continue;
+      }
+      return { ok: false, message: `Telegram menolak mesej: ${reason}` };
+    } catch (err) {
+      const detail = sanitizeTelegramError(err);
+      console.warn(`[Telegram] Ralat rangkaian semasa menghantar mesej (percubaan ${attempt}/${maxAttempts}): ${detail}`);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt - 1] ?? 1500));
+        continue;
+      }
+      return { ok: false, message: "Ralat rangkaian semasa menghubungi Telegram." };
     }
-    const reason = typeof data.description === "string" ? data.description.slice(0, 200) : `HTTP ${res.status}`;
-    console.warn(`[Telegram] Gagal menghantar mesej: ${reason}`);
-    return { ok: false, message: `Telegram menolak mesej: ${reason}` };
-  } catch {
-    console.warn("[Telegram] Ralat rangkaian semasa menghantar mesej.");
-    return { ok: false, message: "Ralat rangkaian semasa menghubungi Telegram." };
   }
+  return { ok: false, message: "Ralat rangkaian semasa menghubungi Telegram." };
 }
 function buildTelegramSetupMessage(setup) {
   const instrumentLabel = setup.instrument === "XAU_USD" ? "XAU/USD" : "WTI";
@@ -1636,72 +2075,149 @@ function buildTelegramSetupMessage(setup) {
     `<b>Status:</b> ${e(setup.statusLabel)}`,
     ``,
     `<b>Zon Entry:</b> ${e(formatPrice(setup.zoneBottom, setup.instrument))} \u2013 ${e(formatPrice(setup.zoneTop, setup.instrument))}`,
-    `<b>SL:</b> ${e(formatPrice(setup.slPrice, setup.instrument))}`,
-    `<b>TP:</b> ${e(formatPrice(setup.tpPrice, setup.instrument))}`,
+    `<b>Entry:</b> ${e(formatPrice(setup.entryPrice, setup.instrument))}`,
+    `<b>SL:</b> ${e(formatPrice(setup.slPrice, setup.instrument))} (-${setup.slPips}p)`,
+    `<b>TP:</b> ${e(formatPrice(setup.tpPrice, setup.instrument))} (+${setup.tpPips}p)`,
+    `<b>R:R:</b> ${e(setup.riskReward)}`,
     ``,
     `<b>Rantaian:</b> ${e(setup.chainLabel)}`
   ].join("\n");
 }
 async function notifyTelegramSetup(setup) {
-  if (!TELEGRAM_CONFIGURED) return;
-  if (!telegramTiers[setup.riskTier]) return;
-  if (telegramSentIds.has(setup.id)) return;
-  rememberTelegramSentId(setup.id);
-  await sendTelegramMessage(buildTelegramSetupMessage(setup));
-}
-async function runBackgroundSetupScan() {
-  const nowMs = Date.now();
-  for (const instrument of ALLOWED_INSTRUMENTS) {
-    let payload = null;
-    if (HAS_OANDA_KEY) {
-      try {
-        const entries = await Promise.all(
-          ALLOWED_TIMEFRAMES.map(async (tf) => [tf, await fetchOandaCandles(instrument, tf, 320)])
-        );
-        const candlesByTf = Object.fromEntries(entries);
-        payload = {
-          instrument,
-          mode: "oanda",
-          environment: OANDA_ENV,
-          bid: 0,
-          ask: 0,
-          changePct: 0,
-          updatedAt: nowMs,
-          candlesByTf
-        };
-      } catch {
-        payload = null;
-      }
-    } else {
-      payload = getTvFeedPayload(instrument);
+  if (!TELEGRAM_CONFIGURED) return false;
+  if (!telegramTiers[setup.riskTier]) return false;
+  if (telegramSentIds.has(setup.id) || telegramInFlightIds.has(setup.id)) return false;
+  telegramInFlightIds.add(setup.id);
+  try {
+    const result = await sendTelegramMessage(buildTelegramSetupMessage(setup));
+    if (result.ok) {
+      rememberTelegramSentId(setup.id);
+      console.log(`[Telegram] Setup dihantar: ${setup.instrument} ${setup.riskTier} ${setup.direction} (${setup.id})`);
+      return true;
     }
-    if (!payload) continue;
-    const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
-    for (const tier of ["low", "medium", "high"]) {
-      const setup = scan.setups[tier];
-      if (!setup) continue;
-      if (!scannerInitialized) {
+    return false;
+  } finally {
+    telegramInFlightIds.delete(setup.id);
+  }
+}
+var HISTORY_FILE = path.join(DATA_DIR, "history-v3.json");
+var HISTORY_MAX = 500;
+function loadServerHistory() {
+  try {
+    if (fs.existsSync(HISTORY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"));
+      if (Array.isArray(parsed)) {
+        return parsed;
+      }
+    }
+  } catch {
+  }
+  return [];
+}
+var serverHistory = loadServerHistory();
+var serverTrackedSetups = {};
+var serverResolvedIds = new Set(serverHistory.map((h) => h.id.replace(/^res-/, "")));
+function saveServerHistory() {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(HISTORY_FILE, JSON.stringify(serverHistory.slice(0, HISTORY_MAX)), { mode: 384 });
+  } catch {
+  }
+}
+async function getLatestInstrumentPayload(instrument, nowMs) {
+  if (HAS_OANDA_KEY) {
+    try {
+      const entries = await Promise.all(
+        ALLOWED_TIMEFRAMES.map(async (tf) => [tf, await fetchOandaCandles(instrument, tf, 320)])
+      );
+      const candlesByTf = Object.fromEntries(entries);
+      return {
+        instrument,
+        mode: "oanda",
+        environment: OANDA_ENV,
+        bid: 0,
+        ask: 0,
+        changePct: 0,
+        updatedAt: nowMs,
+        candlesByTf
+      };
+    } catch {
+      return null;
+    }
+  }
+  return getTvFeedPayload(instrument);
+}
+function syncInstrumentHistory(instrument, candlesByTf, scan, nowMs) {
+  const fromCandles = collectResolvedHistoryFromCandles(candlesByTf, instrument, nowMs);
+  const latestByTf = {
+    M1: candlesByTf.M1?.[candlesByTf.M1.length - 1] ?? null,
+    M5: candlesByTf.M5?.[candlesByTf.M5.length - 1] ?? null,
+    M15: candlesByTf.M15?.[candlesByTf.M15.length - 1] ?? null
+  };
+  const rec = reconcileTrackedSetups(
+    serverTrackedSetups[instrument],
+    scan.setups,
+    latestByTf,
+    nowMs,
+    serverResolvedIds,
+    scannerInitialized,
+    candlesByTf
+  );
+  serverTrackedSetups[instrument] = rec.nextTracked;
+  const prevLen = serverHistory.length;
+  const merged = mergeHistoryEntries(rec.resolved, fromCandles, serverHistory).slice(0, HISTORY_MAX);
+  const changed = merged.length !== prevLen || rec.resolved.length > 0 || fromCandles.some((e) => !serverHistory.some((s) => s.id === e.id));
+  if (changed) {
+    serverHistory = merged;
+    for (const item of serverHistory) {
+      serverResolvedIds.add(item.id.replace(/^res-/, ""));
+    }
+    saveServerHistory();
+  }
+}
+async function dispatchSetupAlerts(instrument, scan, nowMs, isBootSeed) {
+  for (const tier of ["low", "medium", "high"]) {
+    const setup = scan.setups[tier];
+    if (!setup) continue;
+    if (isBootSeed) {
+      const ageMs = nowMs - setup.entryBoCloseTime;
+      if (ageMs > TELEGRAM_FRESH_ON_BOOT_MS) {
         rememberSentId(setup.id);
         if (TELEGRAM_CONFIGURED && !telegramSentIds.has(setup.id)) rememberTelegramSentId(setup.id);
         continue;
       }
-      await notifyTelegramSetup(setup);
-      if (sentSetupIds.has(setup.id)) continue;
-      rememberSentId(setup.id);
-      await broadcastWebPush(
-        {
-          title: `Setup Baru \xB7 ${setup.symbol} ${setup.direction} (${setup.tierLabel})`,
-          body: `Zon ${formatPrice(setup.zoneBottom, instrument)}\u2013${formatPrice(setup.zoneTop, instrument)} \xB7 TP ${formatPrice(setup.tpPrice, instrument)} \xB7 SL ${formatPrice(setup.slPrice, instrument)}`,
-          tag: setup.id,
-          url: "/",
-          instrument: setup.instrument,
-          riskTier: setup.riskTier
-        },
-        { filterTier: setup.riskTier }
-      );
     }
+    await notifyTelegramSetup(setup);
+    if (sentSetupIds.has(setup.id)) continue;
+    rememberSentId(setup.id);
+    await broadcastWebPush(
+      {
+        title: `Setup Baru \xB7 ${setup.symbol} ${setup.direction} (${setup.tierLabel})`,
+        body: `Zon ${formatPrice(setup.zoneBottom, instrument)}\u2013${formatPrice(setup.zoneTop, instrument)} \xB7 TP ${formatPrice(setup.tpPrice, instrument)} \xB7 SL ${formatPrice(setup.slPrice, instrument)}`,
+        tag: setup.id,
+        url: "/",
+        instrument: setup.instrument,
+        riskTier: setup.riskTier
+      },
+      { filterTier: setup.riskTier }
+    );
   }
-  scannerInitialized = true;
+}
+async function runBackgroundSetupScan() {
+  const nowMs = Date.now();
+  const isBootSeed = !scannerInitialized;
+  let scannedAny = false;
+  for (const instrument of ALLOWED_INSTRUMENTS) {
+    const payload = await getLatestInstrumentPayload(instrument, nowMs);
+    if (!payload) continue;
+    scannedAny = true;
+    const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
+    syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
+    await dispatchSetupAlerts(instrument, scan, nowMs, isBootSeed);
+  }
+  if (scannedAny) {
+    scannerInitialized = true;
+  }
 }
 if (!HAS_OANDA_KEY) {
   connectTvFeed("XAU_USD");
@@ -1794,6 +2310,38 @@ app.post("/api/telegram/preferences", (req, res) => {
   telegramTiers = next;
   saveTelegramTiers();
   res.json({ ok: true, tiers: { ...telegramTiers } });
+});
+app.get("/api/bonker/summary", async (_req, res) => {
+  const nowMs = Date.now();
+  const instruments = {};
+  for (const instrument of ALLOWED_INSTRUMENTS) {
+    const payload = await getLatestInstrumentPayload(instrument, nowMs);
+    if (!payload) {
+      instruments[instrument] = { ready: false, setups: { low: null, medium: null, high: null } };
+      continue;
+    }
+    const scan = scanVariantBSetups(payload.candlesByTf, instrument, nowMs);
+    syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
+    dispatchSetupAlerts(instrument, scan, nowMs, !scannerInitialized).catch(() => {
+    });
+    instruments[instrument] = {
+      ready: true,
+      mode: payload.mode,
+      bid: payload.bid,
+      ask: payload.ask,
+      updatedAt: payload.updatedAt,
+      candleCueDaily: scan.candleCueDaily,
+      candleCueHourly: scan.candleCueHourly,
+      setups: scan.setups,
+      tiers: scan.tiers
+    };
+  }
+  res.json({
+    updatedAt: nowMs,
+    instruments,
+    history: serverHistory,
+    winrate: computeWinrate(serverHistory, nowMs)
+  });
 });
 app.get("/api/market/status", (_req, res) => {
   if (HAS_OANDA_KEY) {
@@ -1964,7 +2512,7 @@ async function startServer() {
     setInterval(() => {
       runBackgroundSetupScan().catch(() => {
       });
-    }, 6e4);
+    }, 3e4);
   });
 }
 startServer().catch((err) => {
