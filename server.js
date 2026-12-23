@@ -540,6 +540,46 @@ function buildValidatedSetup(params) {
   };
   return { setup };
 }
+function cfFormedValidHighSetup(cf, dir, instrument, h1Flip, h1Breakouts, m1Candles) {
+  const candlesAtConfirm = m1Candles.filter((c) => c.time <= cf.time);
+  const built = buildValidatedSetup({
+    instrument,
+    tier: "high",
+    direction: dir,
+    directionTf: "H1",
+    tradeTf: "M5",
+    triggerTf: "M1",
+    h1FlipBo: h1Flip,
+    entryBo: cf,
+    entryTfCandles: candlesAtConfirm,
+    h1Breakouts: h1Breakouts.filter((b) => b.closeTime <= cf.closeTime),
+    nowMs: cf.closeTime,
+    hasVr: true,
+    vrTf: "M1",
+    vrNote: "",
+    cfNote: "",
+    sopSummary: "",
+    chainLabel: ""
+  });
+  return built.setup;
+}
+function findFirstHighRiskChain(m5Bo, dir, oppDir, instrument, h1Flip, states, m1Candles, upperTime = Number.POSITIVE_INFINITY) {
+  const vrs = states.M1.breakouts.filter(
+    (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m5Bo.closeTime) && b.time < upperTime
+  );
+  for (let v = 0; v < vrs.length; v++) {
+    const vr = vrs[v];
+    const nextVrTime = v + 1 < vrs.length ? vrs[v + 1].time : upperTime;
+    const cfs = states.M1.breakouts.filter(
+      (b) => b.direction === dir && isStrictlyAfterAnchor(b, vr.closeTime) && b.time < nextVrTime
+    );
+    for (const cf of cfs) {
+      const atConfirm = cfFormedValidHighSetup(cf, dir, instrument, h1Flip, states.H1.breakouts, m1Candles);
+      if (atConfirm) return { vr, cf, setupAtConfirm: atConfirm };
+    }
+  }
+  return null;
+}
 function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
   const states = {};
   for (const tf of STORYLINE_SEQUENCE) {
@@ -809,13 +849,20 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
     (b) => b.direction === dir && isStrictlyAfterAnchor(b, h1Flip.closeTime)
   );
   const m5AfterH1 = m5AfterH1List.length > 0 ? m5AfterH1List[m5AfterH1List.length - 1] : void 0;
+  const firstHighChain = m5AfterH1 ? findFirstHighRiskChain(
+    m5AfterH1,
+    dir,
+    oppDir,
+    instrument,
+    h1Flip,
+    states,
+    candlesByTf.M1 ?? []
+  ) : null;
   const m1VrList = m5AfterH1 ? states.M1.breakouts.filter(
     (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m5AfterH1.closeTime)
   ) : [];
-  const m1Vr = m1VrList.length > 0 ? m1VrList[m1VrList.length - 1] : void 0;
-  const m1CfCandidates = m1Vr ? states.M1.breakouts.filter(
-    (b) => b.direction === dir && isStrictlyAfterAnchor(b, m1Vr.closeTime)
-  ) : [];
+  const m1Vr = firstHighChain ? firstHighChain.vr : m1VrList.length > 0 ? m1VrList[m1VrList.length - 1] : void 0;
+  const m1CfCandidates = firstHighChain ? [firstHighChain.cf] : [];
   let highResult;
   if (!m5AfterH1) {
     highResult = {
@@ -905,6 +952,24 @@ function scanVariantBSetups(candlesByTf, instrument, nowMs = Date.now()) {
         { label: `M1 CF (${dir})`, done: Boolean(validHighSetup), time: latestM1Cf.time }
       ],
       reason: validHighSetup ? void 0 : reasonText
+    };
+  }
+  if (m5AfterH1 && firstHighChain && !highResult.setup) {
+    const usedCf = firstHighChain.cf;
+    highResult = {
+      tier: "high",
+      tierLabel: TIER_RULES.high.tierLabel,
+      subtitle: TIER_RULES.high.subtitle,
+      setup: null,
+      stage: `M5 BO sudah diguna \u2014 tunggu M5 BO ${dir} baru`,
+      chainLabel: `${h1FlipLabel} \u2192 M5 BO ${dir} (${formatTimeShort(m5AfterH1.time)}) sudah diguna (M1 VR ${formatTimeShort(firstHighChain.vr.time)} \u2192 M1 CF ${formatTimeShort(usedCf.time)}) \u2192 tunggu M5 BO ${dir} baru`,
+      steps: [
+        { label: `H1 ${dir} flip`, done: true, time: h1Flip.time },
+        { label: `M5 BO ${dir} (sudah diguna)`, done: true, time: m5AfterH1.time },
+        { label: `M1 VR (${oppDir})`, done: true, time: firstHighChain.vr.time },
+        { label: `M1 CF (${dir})`, done: true, time: usedCf.time }
+      ],
+      reason: `M5 BO ${dir} (${formatTimeShort(m5AfterH1.time)} MYT) sudah digunakan sekali untuk setup High Risk. M1 CF/VR seterusnya di bawah M5 BO yang sama tidak dikira. Menunggu M5 BO ${dir} baharu.`
     };
   }
   return {
@@ -1199,28 +1264,27 @@ function collectResolvedHistoryFromCandles(candlesByTf, instrument, nowMs = Date
     for (let i = 0; i < m5Bos.length; i++) {
       const m5Bo = m5Bos[i];
       const nextM5Time = i + 1 < m5Bos.length ? m5Bos[i + 1].time : nextH1FlipTime;
-      const m1Vrs = states.M1.breakouts.filter(
-        (b) => b.direction === oppDir && isStrictlyAfterAnchor(b, m5Bo.closeTime) && b.time < nextM5Time
+      const chain = findFirstHighRiskChain(
+        m5Bo,
+        dir,
+        oppDir,
+        instrument,
+        h1Flip,
+        states,
+        candlesByTf.M1 ?? [],
+        nextM5Time
       );
-      for (let v = 0; v < m1Vrs.length; v++) {
-        const vr = m1Vrs[v];
-        const nextVrTime = v + 1 < m1Vrs.length ? m1Vrs[v + 1].time : nextM5Time;
-        const m1Cfs = states.M1.breakouts.filter(
-          (b) => b.direction === dir && isStrictlyAfterAnchor(b, vr.closeTime) && b.time < nextVrTime
-        );
-        for (const cf of m1Cfs) {
-          recordCandidate({
-            tier: "high",
-            direction: dir,
-            tradeTf: "M5",
-            triggerTf: "M1",
-            entryBo: cf,
-            triggerCandles: candlesByTf.M1 ?? [],
-            nextH1FlipTime,
-            chainLabel: `${h1FlipLabel} \u2192 M5 ${dir} (${formatTimeShort(m5Bo.time)}) \u2192 M1 VR (${formatTimeShort(vr.time)}) \u2192 M1 CF (${formatTimeShort(cf.time)})`
-          });
-        }
-      }
+      if (!chain) continue;
+      recordCandidate({
+        tier: "high",
+        direction: dir,
+        tradeTf: "M5",
+        triggerTf: "M1",
+        entryBo: chain.cf,
+        triggerCandles: candlesByTf.M1 ?? [],
+        nextH1FlipTime,
+        chainLabel: `${h1FlipLabel} \u2192 M5 ${dir} (${formatTimeShort(m5Bo.time)}) \u2192 M1 VR (${formatTimeShort(chain.vr.time)}) \u2192 M1 CF (${formatTimeShort(chain.cf.time)})`
+      });
     }
   }
   return resolved.sort((a, b) => b.closedAt - a.closedAt);
