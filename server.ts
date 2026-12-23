@@ -14,6 +14,11 @@ import {
   reconcileTrackedSetups,
   scanVariantBSetups,
 } from './src/lib/sopBonker.js';
+import {
+  buildTelegramOutcomeMessage,
+  decideOutcomeNotification,
+  telegramOutcomeId,
+} from './src/lib/telegramOutcomes.js';
 import type {
   Candle,
   HistoryEntry,
@@ -1090,6 +1095,50 @@ async function notifyTelegramSetup(setup: TradeSetup): Promise<boolean> {
   }
 }
 
+// ---- Telegram TP/SL outcome notifications ----
+const SERVER_BOOT_MS = Date.now();
+const telegramOutcomeInFlightIds = new Set<string>();
+
+async function notifyTelegramOutcome(entry: HistoryEntry): Promise<void> {
+  if (!TELEGRAM_CONFIGURED) return;
+  const key = telegramOutcomeId(entry);
+  const decision = decideOutcomeNotification(entry, {
+    bootMs: SERVER_BOOT_MS,
+    nowMs: Date.now(),
+    alreadySent: telegramSentIds.has(key),
+    tierEnabled: Boolean(telegramTiers[entry.riskTier]),
+  });
+  if (decision === 'skip') return;
+  if (decision === 'seed') {
+    // Old/pre-boot outcome: remember silently so it is never announced.
+    rememberTelegramSentId(key);
+    return;
+  }
+  if (telegramOutcomeInFlightIds.has(key)) return;
+  telegramOutcomeInFlightIds.add(key);
+  try {
+    // Same IPv4 + retry helper as setup alerts; mark sent only after Telegram confirms ok.
+    const result = await sendTelegramMessage(buildTelegramOutcomeMessage(entry));
+    if (result.ok) {
+      rememberTelegramSentId(key);
+      console.log(
+        `[Telegram] Keputusan dihantar: ${entry.instrument} ${entry.riskTier} ${entry.direction} ${entry.outcome} (${entry.id})`
+      );
+    }
+  } finally {
+    telegramOutcomeInFlightIds.delete(key);
+  }
+}
+
+async function dispatchTelegramOutcomeAlerts(): Promise<void> {
+  if (!TELEGRAM_CONFIGURED) return;
+  // Oldest first so notifications arrive in chronological order.
+  const entries = [...serverHistory].sort((a, b) => a.closedAt - b.closedAt);
+  for (const entry of entries) {
+    await notifyTelegramOutcome(entry);
+  }
+}
+
 const HISTORY_FILE = path.join(DATA_DIR, 'history-v3.json');
 const HISTORY_MAX = 500;
 
@@ -1232,6 +1281,7 @@ async function runBackgroundSetupScan(): Promise<void> {
     syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
     await dispatchSetupAlerts(instrument, scan, nowMs, isBootSeed);
   }
+  await dispatchTelegramOutcomeAlerts();
   if (scannedAny) {
     scannerInitialized = true;
   }
@@ -1323,6 +1373,8 @@ app.get('/api/telegram/status', (_req: Request, res: Response) => {
     hasToken: Boolean(TELEGRAM_BOT_TOKEN),
     hasChatId: Boolean(TELEGRAM_CHAT_ID),
     tiers: { ...telegramTiers },
+    outcomeAlerts: true,
+    bootAt: SERVER_BOOT_MS,
   });
 });
 
@@ -1382,6 +1434,7 @@ app.get('/api/bonker/summary', async (_req: Request, res: Response) => {
     };
   }
 
+  dispatchTelegramOutcomeAlerts().catch(() => {});
   res.json({
     updatedAt: nowMs,
     instruments,

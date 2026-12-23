@@ -1267,6 +1267,57 @@ function formatTimeShort(ms) {
   }).format(new Date(ms));
 }
 
+// src/lib/telegramOutcomes.ts
+function telegramOutcomeId(entry) {
+  return `outcome:${entry.id}:${entry.outcome}`;
+}
+var OUTCOME_MAX_NOTIFY_AGE_MS = 60 * 6e4;
+function decideOutcomeNotification(entry, opts) {
+  if (entry.outcome !== "TP" && entry.outcome !== "SL") return "skip";
+  if (opts.alreadySent) return "skip";
+  if (entry.closedAt <= opts.bootMs) return "seed";
+  if (opts.nowMs - entry.closedAt > (opts.maxAgeMs ?? OUTCOME_MAX_NOTIFY_AGE_MS)) return "seed";
+  if (!opts.tierEnabled) return "seed";
+  return "notify";
+}
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+var TIER_LABELS = {
+  low: "Low Risk",
+  medium: "Medium Risk",
+  high: "High Risk"
+};
+function buildTelegramOutcomeMessage(entry) {
+  const e = escapeHtml;
+  const instrumentLabel = entry.instrument === "XAU_USD" ? "XAU/USD" : "WTI";
+  const isTp = entry.outcome === "TP";
+  const straight = /Terus ke TP/.test(entry.note ?? "");
+  const pips = Math.abs(entry.pips);
+  const signed = `${entry.pips >= 0 ? "+" : "-"}${pips}p`;
+  const dirEmoji = entry.direction === "BUY" ? "\u{1F7E2}" : "\u{1F534}";
+  const lines = [
+    isTp ? `\u2705 <b>Setup KENA TP \xB7 Bonker Live</b>` : `\u274C <b>Setup KENA SL \xB7 Bonker Live</b>`,
+    ``,
+    `<b>Keputusan:</b> ${isTp ? `Sudah kena TP \u2705 (${signed})${straight ? " \xB7 Terus ke TP tanpa pullback" : ""}` : `Kena SL \u274C (${signed}) \xB7 tidak kena TP`}`,
+    `<b>Instrumen:</b> ${e(instrumentLabel)}`,
+    `<b>Arah:</b> ${dirEmoji} ${e(entry.direction)}`,
+    `<b>Tahap Risiko:</b> ${e(TIER_LABELS[entry.riskTier] ?? entry.riskTier)}`,
+    ``,
+    `<b>Zon Entry:</b> ${e(formatPrice(entry.zoneBottom, entry.instrument))} \u2013 ${e(formatPrice(entry.zoneTop, entry.instrument))}`,
+    `<b>Entry:</b> ${e(formatPrice(entry.entryPrice, entry.instrument))}`,
+    `<b>TP:</b> ${e(formatPrice(entry.tpPrice, entry.instrument))}`,
+    `<b>SL:</b> ${e(formatPrice(entry.slPrice, entry.instrument))}`,
+    `<b>R:R:</b> 1 : 1`,
+    `<b>Hasil:</b> ${signed}`,
+    ``,
+    `<b>Masa setup:</b> ${formatTimeShort(entry.openedAt)} MYT`,
+    `<b>Masa ${isTp ? "TP" : "SL"}:</b> ${formatTimeShort(entry.closedAt)} MYT`
+  ];
+  if (entry.note) lines.push(`<b>Rantaian:</b> ${e(entry.note)}`);
+  return lines.join("\n");
+}
+
 // server.ts
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path.dirname(__filename);
@@ -2100,6 +2151,43 @@ async function notifyTelegramSetup(setup) {
     telegramInFlightIds.delete(setup.id);
   }
 }
+var SERVER_BOOT_MS = Date.now();
+var telegramOutcomeInFlightIds = /* @__PURE__ */ new Set();
+async function notifyTelegramOutcome(entry) {
+  if (!TELEGRAM_CONFIGURED) return;
+  const key = telegramOutcomeId(entry);
+  const decision = decideOutcomeNotification(entry, {
+    bootMs: SERVER_BOOT_MS,
+    nowMs: Date.now(),
+    alreadySent: telegramSentIds.has(key),
+    tierEnabled: Boolean(telegramTiers[entry.riskTier])
+  });
+  if (decision === "skip") return;
+  if (decision === "seed") {
+    rememberTelegramSentId(key);
+    return;
+  }
+  if (telegramOutcomeInFlightIds.has(key)) return;
+  telegramOutcomeInFlightIds.add(key);
+  try {
+    const result = await sendTelegramMessage(buildTelegramOutcomeMessage(entry));
+    if (result.ok) {
+      rememberTelegramSentId(key);
+      console.log(
+        `[Telegram] Keputusan dihantar: ${entry.instrument} ${entry.riskTier} ${entry.direction} ${entry.outcome} (${entry.id})`
+      );
+    }
+  } finally {
+    telegramOutcomeInFlightIds.delete(key);
+  }
+}
+async function dispatchTelegramOutcomeAlerts() {
+  if (!TELEGRAM_CONFIGURED) return;
+  const entries = [...serverHistory].sort((a, b) => a.closedAt - b.closedAt);
+  for (const entry of entries) {
+    await notifyTelegramOutcome(entry);
+  }
+}
 var HISTORY_FILE = path.join(DATA_DIR, "history-v3.json");
 var HISTORY_MAX = 500;
 function loadServerHistory() {
@@ -2215,6 +2303,7 @@ async function runBackgroundSetupScan() {
     syncInstrumentHistory(instrument, payload.candlesByTf, scan, nowMs);
     await dispatchSetupAlerts(instrument, scan, nowMs, isBootSeed);
   }
+  await dispatchTelegramOutcomeAlerts();
   if (scannedAny) {
     scannerInitialized = true;
   }
@@ -2283,7 +2372,9 @@ app.get("/api/telegram/status", (_req, res) => {
     configured: TELEGRAM_CONFIGURED,
     hasToken: Boolean(TELEGRAM_BOT_TOKEN),
     hasChatId: Boolean(TELEGRAM_CHAT_ID),
-    tiers: { ...telegramTiers }
+    tiers: { ...telegramTiers },
+    outcomeAlerts: true,
+    bootAt: SERVER_BOOT_MS
   });
 });
 app.post("/api/telegram/test", async (_req, res) => {
@@ -2336,6 +2427,8 @@ app.get("/api/bonker/summary", async (_req, res) => {
       tiers: scan.tiers
     };
   }
+  dispatchTelegramOutcomeAlerts().catch(() => {
+  });
   res.json({
     updatedAt: nowMs,
     instruments,
